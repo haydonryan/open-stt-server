@@ -138,9 +138,9 @@ checksum = "1254ebf6529f3763c491acfb5ab6e960809e3c75a38584cc664f8c5667fb7107"
 
 [[package]]
 name = "audio-core"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef2b979421ca663b2d4e4bcb37977450bdcd97d365540623a9358c3d95277944"
+checksum = "1a42cf8e5706cfa99ddfdf1b7d7b5f85541e0c06ae6b6df9c404fd0f6d2351ae"
 
 [[package]]
 name = "audioadapter"
@@ -1650,9 +1650,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "is_terminal_polyfill"
