@@ -12,6 +12,7 @@ use log::{debug, info, warn};
 use std::io::Cursor;
 use tekken::Tekkenizer;
 
+use crate::models::DevicePreference;
 use crate::models::audio_utils::{ResampleQuality, resample};
 use crate::models::stt_model::STTModel;
 
@@ -45,10 +46,10 @@ pub struct VoxtralModel {
 }
 
 impl VoxtralModel {
-    pub fn new(stt_model: STTModel, force_cpu: bool) -> Result<Self> {
+    pub fn new(stt_model: STTModel, preference: DevicePreference) -> Result<Self> {
         info!("Loading Voxtral {stt_model:?} model...");
 
-        let device = crate::models::select_device(force_cpu)?;
+        let device = crate::models::select_device(preference)?;
 
         let file_paths = crate::models::download::get_model_file_paths(stt_model)?;
 
@@ -161,7 +162,10 @@ fn transcribe_with_voxtral(
     let num_audio_tokens = batch_size * TOKENS_PER_CHUNK;
 
     for _ in 0..num_audio_tokens {
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "audio_token_id is a tokenizer index bounded by the model vocabulary"
+        )]
         input_tokens.push(audio_token_id as u32);
     }
 
@@ -232,9 +236,16 @@ fn post_process_transcription(text: &str) -> Option<String> {
     Some(cleaned)
 }
 
+#[allow(
+    unsafe_code,
+    reason = "mmap-backed safetensors require a documented immutability invariant for the VarBuilder lifetime"
+)]
 fn load_model_weights<'a>(model_files: &'a [PathBuf], device: &Device) -> Result<VarBuilder<'a>> {
     let dtype = DType::F16;
     info!("Loading {} safetensors files...", model_files.len());
+    // SAFETY: `from_mmaped_safetensors` requires the mapped weights files to stay
+    // immutable for the lifetime of the returned `VarBuilder`; model weights are
+    // read-only cache files owned by this process and are not modified after mapping.
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(model_files, dtype, device)? };
     Ok(vb)
 }
@@ -252,10 +263,16 @@ fn get_f64(json: &serde_json::Value, key: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-fn get_bool(json: &serde_json::Value, key: &str, default: bool) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoolDefault {
+    True,
+    False,
+}
+
+fn get_bool(json: &serde_json::Value, key: &str, default: BoolDefault) -> bool {
     json.get(key)
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(default)
+        .unwrap_or(default == BoolDefault::True)
 }
 
 fn get_str(json: &serde_json::Value, key: &str, default: &str) -> String {
@@ -302,7 +319,7 @@ fn parse_audio_config(json: &serde_json::Value) -> Result<VoxtralEncoderConfig> 
         max_source_positions: get_usize(audio_json, "max_source_positions", 1500),
         layerdrop: get_f64(audio_json, "layerdrop", 0.0),
         initializer_range: get_f64(audio_json, "initializer_range", 0.02),
-        scale_embedding: get_bool(audio_json, "scale_embedding", false),
+        scale_embedding: get_bool(audio_json, "scale_embedding", BoolDefault::False),
         num_mel_bins: get_usize(audio_json, "num_mel_bins", 128),
         head_dim: get_usize(audio_json, "head_dim", 64),
     })
@@ -315,7 +332,10 @@ fn parse_text_config(json: &serde_json::Value) -> Result<VoxtralLlamaConfig> {
         .get("text_config")
         .ok_or_else(|| anyhow::anyhow!("Missing text_config in configuration"))?;
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "model config integer fields fit the struct's bounded u32/usize ranges"
+    )]
     Ok(VoxtralLlamaConfig {
         vocab_size: get_usize(text_json, "vocab_size", 131_072),
         hidden_size: get_usize(text_json, "hidden_size", 3072),
@@ -331,6 +351,6 @@ fn parse_text_config(json: &serde_json::Value) -> Result<VoxtralLlamaConfig> {
         rope_theta: get_f64(text_json, "rope_theta", 100_000_000.0) as f32,
         max_position_embeddings: get_usize(text_json, "max_position_embeddings", 131_072),
         use_flash_attn: USE_FLASH_ATTN,
-        tie_word_embeddings: get_bool(text_json, "attention_bias", false),
+        tie_word_embeddings: get_bool(text_json, "attention_bias", BoolDefault::False),
     })
 }

@@ -7,6 +7,7 @@ use log::{debug, info, warn};
 use std::io::Cursor;
 use tokenizers::Tokenizer;
 
+use crate::models::DevicePreference;
 use crate::models::audio_utils::{ResampleQuality, resample};
 use crate::models::stt_model::STTModel;
 
@@ -18,10 +19,16 @@ pub enum Model {
     Normal(m::model::Whisper),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushMode {
+    Enabled,
+    Disabled,
+}
+
 impl Model {
-    pub fn encoder_forward(&mut self, x: &Tensor, flush: bool) -> candle_core::Result<Tensor> {
+    pub fn encoder_forward(&mut self, x: &Tensor, flush: FlushMode) -> candle_core::Result<Tensor> {
         match self {
-            Self::Normal(m) => m.encoder.forward(x, flush),
+            Self::Normal(m) => m.encoder.forward(x, flush == FlushMode::Enabled),
         }
     }
 
@@ -29,10 +36,10 @@ impl Model {
         &mut self,
         x: &Tensor,
         xa: &Tensor,
-        flush: bool,
+        flush: FlushMode,
     ) -> candle_core::Result<Tensor> {
         match self {
-            Self::Normal(m) => m.decoder.forward(x, xa, flush),
+            Self::Normal(m) => m.decoder.forward(x, xa, flush == FlushMode::Enabled),
         }
     }
 
@@ -57,10 +64,14 @@ pub struct WhisperModel {
 }
 
 impl WhisperModel {
-    pub fn new(stt_model: STTModel, force_cpu: bool) -> Result<Self> {
+    #[allow(
+        unsafe_code,
+        reason = "mmap-backed safetensors require a documented immutability invariant for the VarBuilder lifetime"
+    )]
+    pub fn new(stt_model: STTModel, preference: DevicePreference) -> Result<Self> {
         info!("Loading Whisper {stt_model:?} model...");
 
-        let device = crate::models::select_device(force_cpu)?;
+        let device = crate::models::select_device(preference)?;
 
         let file_paths = crate::models::download::get_model_file_paths(stt_model)?;
 
@@ -85,6 +96,9 @@ impl WhisperModel {
         cursor.read_f32_into::<LittleEndian>(&mut mel_filters)?;
 
         info!("Loading model weights...");
+        // SAFETY: `from_mmaped_safetensors` requires the mapped weights file to stay
+        // immutable for the lifetime of the returned `VarBuilder`; model weights are
+        // read-only cache files owned by this process and are not modified after mapping.
         let vb = unsafe {
             VarBuilder::from_mmaped_safetensors(&[weights_path], m::DTYPE, &device)
                 .context("Failed to load model weights")?
@@ -105,7 +119,9 @@ impl WhisperModel {
         let eot_token = lookup(m::EOT_TOKEN)?;
         let no_timestamps_token = lookup(m::NO_TIMESTAMPS_TOKEN)?;
 
-        let suppress_tokens: Vec<f32> = (0..u32::try_from(config.vocab_size).unwrap())
+        let vocab_size =
+            u32::try_from(config.vocab_size).context("vocab_size does not fit in u32")?;
+        let suppress_tokens: Vec<f32> = (0..vocab_size)
             .map(|i| {
                 if config.suppress_tokens.contains(&i) {
                     f32::NEG_INFINITY
@@ -200,7 +216,7 @@ impl WhisperModel {
     }
 
     fn decode_simple(&mut self, mel: &Tensor, temperature: f64) -> Result<String> {
-        let audio_features = self.model.encoder_forward(mel, true)?;
+        let audio_features = self.model.encoder_forward(mel, FlushMode::Enabled)?;
 
         let sample_len = self.config.max_target_positions / 2;
         let mut tokens = vec![self.sot_token];
@@ -215,9 +231,14 @@ impl WhisperModel {
         for i in 0..sample_len {
             let tokens_t = Tensor::new(tokens.as_slice(), mel.device())?;
             let tokens_t = tokens_t.unsqueeze(0)?;
+            let flush = if i == 0 {
+                FlushMode::Enabled
+            } else {
+                FlushMode::Disabled
+            };
             let ys = self
                 .model
-                .decoder_forward(&tokens_t, &audio_features, i == 0)?;
+                .decoder_forward(&tokens_t, &audio_features, flush)?;
 
             let (_, seq_len, _) = ys.dims3()?;
             let logits = self
@@ -252,7 +273,10 @@ impl WhisperModel {
 }
 
 /// Return the index of the maximum value in a float slice as a u32 token id.
-#[allow(clippy::cast_possible_truncation)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "token indices come from a slice bounded by vocab_size, which fits u32"
+)]
 fn argmax(v: &[f32]) -> u32 {
     v.iter()
         .enumerate()

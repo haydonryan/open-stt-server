@@ -66,7 +66,10 @@ pub struct TranscriptionResponse {
 /// - `temperature`     – float (accepted but not used yet)
 // The handler is a linear multipart-parse + dispatch flow; splitting it
 // would harm readability more than help, so keep it as one cohesive unit.
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "multipart parse + dispatch is a single cohesive request handler"
+)]
 pub async fn transcribe(
     State(state): State<AppState>,
     headers: HeaderMap,

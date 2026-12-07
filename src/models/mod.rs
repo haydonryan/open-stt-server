@@ -25,10 +25,17 @@ use voxtral::VoxtralModel;
 #[cfg(feature = "candle")]
 use whisper::WhisperModel;
 
+/// Whether the caller explicitly requested CPU execution or allows GPU selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePreference {
+    ForceCpu,
+    Auto,
+}
+
 /// Select the best available compute device.
 #[cfg(feature = "candle")]
-pub fn select_device(force_cpu: bool) -> Result<Device> {
-    if force_cpu {
+pub fn select_device(preference: DevicePreference) -> Result<Device> {
+    if preference == DevicePreference::ForceCpu {
         info!("Using CPU (forced by user)");
         return Ok(Device::Cpu);
     }
@@ -76,12 +83,12 @@ impl ModelInstance {
 
 /// Load a model synchronously (blocking). Call from a `spawn_blocking` context.
 #[cfg(feature = "candle")]
-pub fn load_model_blocking(model: STTModel, force_cpu: bool) -> Result<ModelInstance> {
+pub fn load_model_blocking(model: STTModel, preference: DevicePreference) -> Result<ModelInstance> {
     if model.is_voxtral() {
-        let m = VoxtralModel::new(model, force_cpu)?;
+        let m = VoxtralModel::new(model, preference)?;
         Ok(ModelInstance::Voxtral(Box::new(m)))
     } else {
-        let m = WhisperModel::new(model, force_cpu)?;
+        let m = WhisperModel::new(model, preference)?;
         Ok(ModelInstance::Whisper(Box::new(m)))
     }
 }
@@ -106,7 +113,10 @@ impl ModelInstance {
 
 /// Load a model synchronously (blocking). Call from a `spawn_blocking` context.
 #[cfg(not(feature = "candle"))]
-pub fn load_model_blocking(_model: STTModel, _force_cpu: bool) -> Result<ModelInstance> {
+pub fn load_model_blocking(
+    _model: STTModel,
+    _preference: DevicePreference,
+) -> Result<ModelInstance> {
     Err(anyhow::anyhow!(
         "Model support is disabled. Rebuild with the `candle` feature enabled."
     ))

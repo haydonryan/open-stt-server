@@ -51,8 +51,10 @@ async fn download_file(model_id: &str, revision: &str, filename: &str) -> Result
         fs::create_dir_all(parent).await?;
     }
 
-    let blob_relative_path =
-        std::path::Path::new("../../blobs").join(final_blob_path.file_name().unwrap());
+    let blob_name = final_blob_path.file_name().ok_or_else(|| {
+        anyhow::anyhow!("blob path has no file name: {}", final_blob_path.display())
+    })?;
+    let blob_relative_path = std::path::Path::new("../../blobs").join(blob_name);
 
     #[cfg(unix)]
     {

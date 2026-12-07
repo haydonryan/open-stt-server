@@ -21,7 +21,9 @@ mod audio;
 mod models;
 mod server;
 
-use models::{ModelInstance, SharedModel, load_model_blocking, stt_model::STTModel};
+use models::{
+    DevicePreference, ModelInstance, SharedModel, load_model_blocking, stt_model::STTModel,
+};
 use server::{routes, state::AppState};
 
 use argy::FromArgs;
@@ -140,10 +142,14 @@ async fn main() -> Result<()> {
     for model in &cfg.models {
         info!("Loading model: {model}");
         let model_clone = *model;
-        let force_cpu = cfg.force_cpu;
+        let preference = if cfg.force_cpu {
+            DevicePreference::ForceCpu
+        } else {
+            DevicePreference::Auto
+        };
 
         let instance: ModelInstance =
-            tokio::task::spawn_blocking(move || load_model_blocking(model_clone, force_cpu))
+            tokio::task::spawn_blocking(move || load_model_blocking(model_clone, preference))
                 .await??;
 
         let shared: SharedModel = Arc::new(Mutex::new(instance));
@@ -180,8 +186,8 @@ const fn binary_name() -> &'static str {
     env!("CARGO_PKG_NAME")
 }
 
-fn target_triplet_and_archive() -> (&'static str, &'static str) {
-    if cfg!(all(
+fn target_triplet_and_archive() -> Result<(&'static str, &'static str)> {
+    let target = if cfg!(all(
         target_os = "linux",
         target_arch = "x86_64",
         target_env = "gnu"
@@ -204,8 +210,11 @@ fn target_triplet_and_archive() -> (&'static str, &'static str) {
     } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
         ("aarch64-pc-windows-msvc", "zip")
     } else {
-        panic!("unsupported target platform for self-update");
-    }
+        return Err(anyhow::anyhow!(
+            "unsupported target platform for self-update"
+        ));
+    };
+    Ok(target)
 }
 
 fn parse_release_version(tag_name: &str) -> Result<Version> {
@@ -297,7 +306,7 @@ async fn update() -> Result<()> {
         println!("Already on the latest version ({current})");
         return Ok(());
     }
-    let (target, archive_ext) = target_triplet_and_archive();
+    let (target, archive_ext) = target_triplet_and_archive()?;
     let asset_name = format!("{}-{}.{}", binary_name(), target, archive_ext);
     let asset = release
         .assets

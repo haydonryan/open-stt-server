@@ -95,7 +95,10 @@ mod tests {
     /// Build a minimal mono 16-bit PCM WAV in memory.
     /// Build a minimal mono 16-bit PCM WAV in memory.
     // WAV header fields are 16-bit; the truncating casts are inherent to the format.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "WAV header fields are fixed 16-bit; the casts are inherent to the format"
+    )]
     fn build_wav(sample_rate: u32, sample_count: usize) -> Vec<u8> {
         let bits_per_sample: u32 = 16;
         let channels: u16 = 1;

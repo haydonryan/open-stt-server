@@ -14,7 +14,8 @@ pub enum ResampleQuality {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    clippy::cast_sign_loss
+    clippy::cast_sign_loss,
+    reason = "resampling converts bounded sample-rate ratios and non-negative sample counts for audio math"
 )]
 pub fn resample(
     samples: &[f32],
