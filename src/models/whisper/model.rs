@@ -250,9 +250,9 @@ impl WhisperModel {
 
             let next_token = if temperature > 0f64 {
                 let prs = softmax(&(&logits / temperature)?, 0)?;
-                argmax(&prs.to_vec1()?)
+                argmax(&prs.to_vec1()?)?
             } else {
-                argmax(&logits.to_vec1()?)
+                argmax(&logits.to_vec1()?)?
             };
 
             tokens.push(next_token);
@@ -271,14 +271,27 @@ impl WhisperModel {
     }
 }
 
-/// Return the index of the maximum value in a float slice as a u32 token id.
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "token indices come from a slice bounded by vocab_size, which fits u32"
-)]
-fn argmax(v: &[f32]) -> u32 {
-    v.iter()
+/// Return the index of the maximum value in a float slice as a token id.
+fn argmax(v: &[f32]) -> Result<u32> {
+    let (index, _) = v
+        .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map_or(0, |(i, _)| i as u32)
+        .ok_or_else(|| anyhow::anyhow!("cannot select a token from empty logits"))?;
+    u32::try_from(index).context("token index does not fit u32")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::argmax;
+
+    #[test]
+    fn argmax_selects_highest_scoring_token() {
+        assert_eq!(argmax(&[0.1, 0.9, 0.4]).unwrap(), 1);
+    }
+
+    #[test]
+    fn argmax_errors_on_empty_logits() {
+        assert!(argmax(&[]).is_err());
+    }
 }
