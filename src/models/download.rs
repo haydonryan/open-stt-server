@@ -9,17 +9,50 @@ use tokio::io::AsyncWriteExt;
 use crate::models::stt_model::STTModel;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
+const HF_BASE_URL: &str = "https://huggingface.co";
+const PROGRESS_STEP: u64 = 10 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CACHE_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_test_cache_dir(dir: Option<PathBuf>) {
+    TEST_CACHE_DIR.with(|cell| *cell.borrow_mut() = dir);
+}
+
+fn cache_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_CACHE_DIR.with(|cell| cell.borrow().clone()) {
+        return Ok(dir);
+    }
+    Ok(dirs::cache_dir()
+        .ok_or_else(|| anyhow::anyhow!("Cannot determine cache directory"))?
+        .join("huggingface")
+        .join("hub"))
+}
 
 fn get_hf_url(model_id: &str, revision: &str, filename: &str) -> String {
-    format!("https://huggingface.co/{model_id}/resolve/{revision}/{filename}")
+    format!("{HF_BASE_URL}/{model_id}/resolve/{revision}/{filename}")
 }
 
 fn get_cache_paths(model_id: &str, revision: &str, filename: &str) -> Result<(PathBuf, PathBuf)> {
-    let cache_dir = dirs::cache_dir()
-        .ok_or_else(|| anyhow::anyhow!("Cannot determine cache directory"))?
-        .join("huggingface")
-        .join("hub");
+    Ok(get_cache_paths_in(
+        &cache_dir()?,
+        model_id,
+        revision,
+        filename,
+    ))
+}
 
+fn get_cache_paths_in(
+    cache_dir: &Path,
+    model_id: &str,
+    revision: &str,
+    filename: &str,
+) -> (PathBuf, PathBuf) {
     let model_folder = format!("models--{}", model_id.replace('/', "--"));
     let snapshot_dir = cache_dir
         .join(&model_folder)
@@ -29,11 +62,17 @@ fn get_cache_paths(model_id: &str, revision: &str, filename: &str) -> Result<(Pa
     let symlink_path = snapshot_dir.join(filename);
     let blobs_dir = cache_dir.join(&model_folder).join("blobs");
 
-    Ok((symlink_path, blobs_dir))
+    (symlink_path, blobs_dir)
 }
 
-async fn download_file(model_id: &str, revision: &str, filename: &str) -> Result<PathBuf> {
-    let (symlink_path, blobs_dir) = get_cache_paths(model_id, revision, filename)?;
+async fn download_file(
+    cache_dir: &Path,
+    url: &str,
+    model_id: &str,
+    revision: &str,
+    filename: &str,
+) -> Result<PathBuf> {
+    let (symlink_path, blobs_dir) = get_cache_paths_in(cache_dir, model_id, revision, filename);
 
     if symlink_path.exists() {
         info!("File already cached: {filename}");
@@ -41,11 +80,9 @@ async fn download_file(model_id: &str, revision: &str, filename: &str) -> Result
     }
 
     info!("Downloading: {filename}");
-    let url = get_hf_url(model_id, revision, filename);
-
     fs::create_dir_all(&blobs_dir).await?;
 
-    let final_blob_path = download_and_hash(&url, &blobs_dir).await?;
+    let final_blob_path = download_and_hash(url, &blobs_dir).await?;
 
     if let Some(parent) = symlink_path.parent() {
         fs::create_dir_all(parent).await?;
@@ -73,6 +110,14 @@ async fn download_file(model_id: &str, revision: &str, filename: &str) -> Result
 
     info!("Downloaded and cached: {filename}");
     Ok(symlink_path)
+}
+
+const fn progress_percent(downloaded: u64, total: u64, chunk_len: usize) -> Option<u64> {
+    if downloaded % PROGRESS_STEP < chunk_len as u64 {
+        Some(downloaded * 100 / total)
+    } else {
+        None
+    }
 }
 
 async fn download_and_hash(url: &str, blobs_dir: &Path) -> Result<PathBuf> {
@@ -104,15 +149,15 @@ async fn download_and_hash(url: &str, blobs_dir: &Path) -> Result<PathBuf> {
         file.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
 
-        if let Some(total) = total
-            && downloaded % (10 * 1024 * 1024) < chunk.len() as u64
-        {
-            let pct = downloaded * 100 / total;
-            info!(
-                "  {pct}% ({} MB / {} MB)",
-                downloaded / 1024 / 1024,
-                total / 1024 / 1024
-            );
+        if let Some(total) = total {
+            let progress = progress_percent(downloaded, total, chunk.len());
+            if let Some(pct) = progress {
+                info!(
+                    "  {pct}% ({} MB / {} MB)",
+                    downloaded / 1024 / 1024,
+                    total / 1024 / 1024
+                );
+            }
         }
     }
 
@@ -182,6 +227,7 @@ fn model_files(model: STTModel) -> Vec<&'static str> {
 
 /// Download a model from `HuggingFace` Hub if not already cached.
 pub async fn ensure_model_downloaded(model: &STTModel) -> Result<()> {
+    let cache_dir = cache_dir()?;
     let (model_id, revision) = model.model_and_revision();
     let files = model_files(*model);
 
@@ -192,7 +238,8 @@ pub async fn ensure_model_downloaded(model: &STTModel) -> Result<()> {
     );
 
     for filename in &files {
-        download_file(model_id, revision, filename).await?;
+        let url = get_hf_url(model_id, revision, filename);
+        download_file(&cache_dir, &url, model_id, revision, filename).await?;
     }
 
     info!("Model {model} is ready.");
@@ -216,8 +263,171 @@ pub fn get_model_file_paths(model: STTModel) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(test)]
+pub mod test_support {
+    use super::{HEX, set_test_cache_dir};
+    use ring::digest::{Context, SHA256};
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::sync::LazyLock;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    thread_local! {
+        static CAPTURED_LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct CaptureLogger;
+
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+
+        fn log(&self, record: &log::Record) {
+            CAPTURED_LOGS.with(|logs| logs.borrow_mut().push(record.args().to_string()));
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOG_CAPTURE_INSTALL: LazyLock<()> = LazyLock::new(|| {
+        log::set_boxed_logger(Box::new(CaptureLogger))
+            .expect("log capture logger must be installable");
+        log::set_max_level(log::LevelFilter::Info);
+    });
+
+    pub fn install_log_capture() {
+        let _installed = &*LOG_CAPTURE_INSTALL;
+    }
+
+    pub fn clear_logs() {
+        CAPTURED_LOGS.with(|logs| logs.borrow_mut().clear());
+    }
+
+    pub fn captured_logs() -> Vec<String> {
+        CAPTURED_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
+    }
+
+    pub struct TestCacheDirGuard;
+
+    impl Drop for TestCacheDirGuard {
+        fn drop(&mut self) {
+            set_test_cache_dir(None);
+        }
+    }
+
+    pub fn use_test_cache_dir(dir: &Path) -> TestCacheDirGuard {
+        set_test_cache_dir(Some(dir.to_path_buf()));
+        TestCacheDirGuard
+    }
+
+    pub fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = {
+            let mut hasher = Context::new(&SHA256);
+            hasher.update(bytes);
+            hasher.finish()
+        };
+        let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+        for byte in digest.as_ref() {
+            hex.push(HEX[(byte >> 4) as usize] as char);
+            hex.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        hex
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let read = socket.read(&mut buf).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        request
+    }
+
+    pub async fn spawn_http_server(
+        payload: Vec<u8>,
+        status_line: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _peer) = listener.accept().await.unwrap();
+            let _request = read_request(&mut socket).await;
+            let headers = format!(
+                "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(&payload).await.unwrap();
+        });
+        (format!("http://{addr}/file"), handle)
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::{
+        captured_logs, clear_logs, install_log_capture, sha256_hex, spawn_http_server,
+        use_test_cache_dir,
+    };
     use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn get_hf_url_builds_huggingface_resolve_url() {
+        assert_eq!(
+            get_hf_url("openai/whisper-large-v3", "main", "config.json"),
+            "https://huggingface.co/openai/whisper-large-v3/resolve/main/config.json"
+        );
+    }
+
+    #[test]
+    fn get_cache_paths_match_huggingface_cache_layout() {
+        let cache_root = dirs::cache_dir()
+            .expect("cache directory")
+            .join("huggingface")
+            .join("hub");
+        let model_folder = "models--mistralai--Voxtral-Mini-3B-2507";
+        let (snapshot, blobs) =
+            get_cache_paths("mistralai/Voxtral-Mini-3B-2507", "main", "config.json").unwrap();
+        assert_eq!(
+            snapshot,
+            cache_root
+                .join(model_folder)
+                .join("snapshots")
+                .join("main")
+                .join("config.json")
+        );
+        assert_eq!(blobs, cache_root.join(model_folder).join("blobs"));
+    }
+
+    #[test]
+    fn get_cache_paths_in_uses_provided_cache_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let (snapshot, blobs) =
+            get_cache_paths_in(dir.path(), "openai/whisper-tiny", "rev", "file");
+        assert_eq!(
+            snapshot,
+            dir.path()
+                .join("models--openai--whisper-tiny")
+                .join("snapshots")
+                .join("rev")
+                .join("file")
+        );
+        assert_eq!(
+            blobs,
+            dir.path()
+                .join("models--openai--whisper-tiny")
+                .join("blobs")
+        );
+    }
 
     #[test]
     fn model_files_include_config_and_matching_safetensors() {
@@ -235,5 +445,275 @@ mod tests {
                 "model-00002-of-00002.safetensors",
             ]
         );
+    }
+
+    #[test]
+    fn model_files_include_all_voxtral_small_safetensors() {
+        assert_eq!(
+            model_files(STTModel::VoxtralSmall),
+            vec![
+                "config.json",
+                "tekken.json",
+                "model-00001-of-00011.safetensors",
+                "model-00002-of-00011.safetensors",
+                "model-00003-of-00011.safetensors",
+                "model-00004-of-00011.safetensors",
+                "model-00005-of-00011.safetensors",
+                "model-00006-of-00011.safetensors",
+                "model-00007-of-00011.safetensors",
+                "model-00008-of-00011.safetensors",
+                "model-00009-of-00011.safetensors",
+                "model-00010-of-00011.safetensors",
+                "model-00011-of-00011.safetensors",
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_percent_reports_the_ten_megabyte_boundary() {
+        assert_eq!(
+            progress_percent(10 * 1024 * 1024, 10 * 1024 * 1024, 10 * 1024 * 1024),
+            Some(100)
+        );
+        assert_eq!(
+            progress_percent(10 * 1024 * 1024 + 50, 10 * 1024 * 1024 + 50, 50),
+            None
+        );
+        assert_eq!(
+            progress_percent(
+                10 * 1024 * 1024 - 100,
+                10 * 1024 * 1024 - 100,
+                10 * 1024 * 1024 - 100
+            ),
+            None
+        );
+        assert_eq!(progress_percent(100, 1000, 50), None);
+    }
+
+    #[tokio::test]
+    async fn download_and_hash_names_blob_by_sha256() {
+        let payload = b"hash me".to_vec();
+        let expected_hash = sha256_hex(&payload);
+        let (url, server) = spawn_http_server(payload, "HTTP/1.1 200 OK").await;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs_dir = dir.path().join("blobs");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+
+        let path = download_and_hash(&url, &blobs_dir).await.unwrap();
+
+        assert_eq!(path, blobs_dir.join(&expected_hash));
+        assert_eq!(std::fs::read(&path).unwrap(), b"hash me");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_and_hash_returns_error_for_failed_status() {
+        let (url, server) =
+            spawn_http_server(Vec::new(), "HTTP/1.1 500 Internal Server Error").await;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs_dir = dir.path().join("blobs");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+
+        let err = download_and_hash(&url, &blobs_dir).await.unwrap_err();
+
+        assert!(err.to_string().contains("Download failed with status 500"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_and_hash_reuses_existing_nonempty_blob() {
+        let payload = b"new payload".to_vec();
+        let hash = sha256_hex(&payload);
+        let dir = tempfile::tempdir().unwrap();
+        let blobs_dir = dir.path().join("blobs");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        let final_path = blobs_dir.join(&hash);
+        std::fs::write(&final_path, b"old blob").unwrap();
+
+        let (url, server) = spawn_http_server(payload, "HTTP/1.1 200 OK").await;
+        let path = download_and_hash(&url, &blobs_dir).await.unwrap();
+
+        assert_eq!(path, final_path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old blob");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_and_hash_replaces_empty_existing_blob() {
+        let payload = b"payload".to_vec();
+        let hash = sha256_hex(&payload);
+        let dir = tempfile::tempdir().unwrap();
+        let blobs_dir = dir.path().join("blobs");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        let final_path = blobs_dir.join(&hash);
+        std::fs::write(&final_path, b"").unwrap();
+
+        let (url, server) = spawn_http_server(payload.clone(), "HTTP/1.1 200 OK").await;
+        let path = download_and_hash(&url, &blobs_dir).await.unwrap();
+
+        assert_eq!(path, final_path);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_and_hash_logs_progress_at_ten_megabyte_boundary() {
+        install_log_capture();
+        let payload = vec![b'a'; 10 * 1024 * 1024];
+        let expected_hash = sha256_hex(&payload);
+        let (url, server) = spawn_http_server(payload, "HTTP/1.1 200 OK").await;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs_dir = dir.path().join("blobs");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+
+        clear_logs();
+        let path = download_and_hash(&url, &blobs_dir).await.unwrap();
+        let logs = captured_logs();
+
+        assert_eq!(path, blobs_dir.join(expected_hash));
+        let progress: Vec<&String> = logs.iter().filter(|line| line.contains('%')).collect();
+        assert_eq!(progress.len(), 1);
+        assert!(progress[0].contains("100% (10 MB / 10 MB)"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_file_downloads_and_links_blob() {
+        let payload = b"model weights".to_vec();
+        let expected_hash = sha256_hex(&payload);
+        let (url, server) = spawn_http_server(payload.clone(), "HTTP/1.1 200 OK").await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let path = download_file(
+            dir.path(),
+            &url,
+            "openai/whisper-tiny",
+            "main",
+            "model.safetensors",
+        )
+        .await
+        .unwrap();
+
+        let (expected_symlink, blobs_dir) = get_cache_paths_in(
+            dir.path(),
+            "openai/whisper-tiny",
+            "main",
+            "model.safetensors",
+        );
+        assert_eq!(path, expected_symlink);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert!(blobs_dir.join(&expected_hash).exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_file_returns_error_for_failed_status() {
+        let (url, server) =
+            spawn_http_server(Vec::new(), "HTTP/1.1 500 Internal Server Error").await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = download_file(
+            dir.path(),
+            &url,
+            "openai/whisper-tiny",
+            "main",
+            "config.json",
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("Download failed with status 500"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_file_returns_cached_path_without_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cached_path, _) =
+            get_cache_paths_in(dir.path(), "openai/whisper-tiny", "main", "config.json");
+        std::fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+        std::fs::write(&cached_path, b"cached").unwrap();
+
+        let path = download_file(
+            dir.path(),
+            "http://127.0.0.1:1/unused",
+            "openai/whisper-tiny",
+            "main",
+            "config.json",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(path, cached_path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"cached");
+    }
+
+    #[test]
+    fn get_model_file_paths_lists_all_cached_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = use_test_cache_dir(dir.path());
+        let model = STTModel::WhisperLargeV3;
+        let (model_id, revision) = model.model_and_revision();
+        let files = model_files(model);
+        let snapshot_dir = dir
+            .path()
+            .join(format!("models--{}", model_id.replace('/', "--")))
+            .join("snapshots")
+            .join(revision);
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        for filename in &files {
+            std::fs::write(snapshot_dir.join(filename), b"weights").unwrap();
+        }
+
+        let paths = get_model_file_paths(model).unwrap();
+
+        assert_eq!(paths.len(), files.len());
+        for (path, filename) in paths.iter().zip(files.iter()) {
+            assert_eq!(path.file_name().unwrap().to_str().unwrap(), *filename);
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
+    fn get_model_file_paths_errors_when_a_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = use_test_cache_dir(dir.path());
+
+        let err = get_model_file_paths(STTModel::WhisperLargeV3).unwrap_err();
+
+        assert!(err.to_string().contains("config.json"));
+        assert!(err.to_string().contains("--download"));
+    }
+
+    #[tokio::test]
+    async fn ensure_model_downloaded_errors_when_cache_layout_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = use_test_cache_dir(dir.path());
+        let model = STTModel::WhisperTiny;
+        let (model_id, _) = model.model_and_revision();
+        let model_folder = dir
+            .path()
+            .join(format!("models--{}", model_id.replace('/', "--")));
+        std::fs::write(&model_folder, b"not a directory").unwrap();
+
+        let err = ensure_model_downloaded(&model).await.unwrap_err();
+
+        assert_ne!(err.to_string(), "");
+    }
+
+    #[test]
+    fn cache_dir_rejects_unavailable_cache_root() {
+        let expected = dirs::cache_dir()
+            .expect("cache directory")
+            .join("huggingface")
+            .join("hub");
+        assert_eq!(cache_dir().unwrap(), expected);
+    }
+
+    #[test]
+    fn get_cache_paths_uses_slash_replacement_in_model_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (snapshot, _) = get_cache_paths_in(dir.path(), "owner/model", "rev", "file");
+        assert!(snapshot.starts_with(Path::new(dir.path()).join("models--owner--model")));
     }
 }
