@@ -249,6 +249,7 @@ pub async fn health() -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::FromRequest;
     use axum::http::HeaderValue;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -295,5 +296,282 @@ mod tests {
         headers.insert("Authorization", HeaderValue::from_static("Bearer secret"));
 
         assert!(check_auth(&state, &headers).is_ok());
+    }
+
+    fn stub_model(outcome: crate::models::TestModelOutcome) -> crate::models::SharedModel {
+        Arc::new(tokio::sync::Mutex::new(
+            crate::models::ModelInstance::TestStub(outcome),
+        ))
+    }
+
+    fn state_with_models(
+        default_model: &str,
+        models: &[(&str, crate::models::TestModelOutcome)],
+    ) -> AppState {
+        let models: HashMap<String, crate::models::SharedModel> = models
+            .iter()
+            .map(|(name, outcome)| ((*name).to_string(), stub_model(outcome.clone())))
+            .collect();
+        AppState {
+            models: Arc::new(models),
+            default_model: default_model.to_string(),
+            api_key: None,
+        }
+    }
+
+    fn wav_bytes() -> Vec<u8> {
+        const SAMPLE_RATE: u32 = 16000;
+        const SAMPLE_COUNT: u32 = 4;
+        const BITS_PER_SAMPLE: u16 = 16;
+        let channels: u16 = 1;
+        let block_align = channels * BITS_PER_SAMPLE / 8;
+        let byte_rate = SAMPLE_RATE * u32::from(block_align);
+        let data_size = SAMPLE_COUNT * u32::from(block_align);
+
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        wav.extend(vec![0u8; usize::try_from(data_size).unwrap()]);
+        wav
+    }
+
+    const BOUNDARY: &str = "test-boundary";
+
+    fn multipart_body(fields: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(b"--");
+            body.extend_from_slice(BOUNDARY.as_bytes());
+            body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(b"\"\r\n\r\n");
+            body.extend_from_slice(value);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(BOUNDARY.as_bytes());
+        body.extend_from_slice(b"--\r\n");
+        body
+    }
+
+    async fn multipart(fields: &[(&str, &[u8])]) -> Multipart {
+        let request = axum::http::Request::builder()
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(axum::body::Body::from(multipart_body(fields)))
+            .unwrap();
+        Multipart::from_request(request, &()).await.unwrap()
+    }
+
+    async fn json_body(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn api_error_maps_status_message_and_type() {
+        let response = api_error(
+            StatusCode::BAD_REQUEST,
+            "bad request",
+            "invalid_request_error",
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["message"], "bad request");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn transcribe_accepts_file_field_and_returns_json_text() {
+        let state = state_with_models(
+            "whisper-tiny",
+            &[(
+                "whisper-tiny",
+                crate::models::TestModelOutcome::Transcript("hello".to_string()),
+            )],
+        );
+        let wav = wav_bytes();
+        let multipart = multipart(&[("file", wav.as_slice())]).await;
+        let response = transcribe(State(state), HeaderMap::new(), multipart)
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["text"], "hello");
+    }
+
+    #[tokio::test]
+    async fn transcribe_text_response_format_returns_plain_text() {
+        let state = state_with_models(
+            "whisper-tiny",
+            &[(
+                "whisper-tiny",
+                crate::models::TestModelOutcome::Transcript("hello".to_string()),
+            )],
+        );
+        let wav = wav_bytes();
+        let multipart =
+            multipart(&[("file", wav.as_slice()), ("response_format", &b"text"[..])]).await;
+        let response = transcribe(State(state), HeaderMap::new(), multipart)
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn transcribe_rejects_unloaded_model() {
+        let state = state_with_models(
+            "whisper-tiny",
+            &[(
+                "whisper-tiny",
+                crate::models::TestModelOutcome::Transcript("hello".to_string()),
+            )],
+        );
+        let wav = wav_bytes();
+        let multipart =
+            multipart(&[("file", wav.as_slice()), ("model", &b"whisper-base"[..])]).await;
+        let response = transcribe(State(state), HeaderMap::new(), multipart)
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(response).await;
+        assert_eq!(
+            body["error"]["message"],
+            "Model 'whisper-base' is not loaded. Available: whisper-tiny"
+        );
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn transcribe_rejects_missing_file_field() {
+        let state = state_with_models(
+            "whisper-tiny",
+            &[(
+                "whisper-tiny",
+                crate::models::TestModelOutcome::Transcript("hello".to_string()),
+            )],
+        );
+        let multipart = multipart(&[("model", &b"whisper-tiny"[..])]).await;
+        let response = transcribe(State(state), HeaderMap::new(), multipart)
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["message"], "Missing required field: file");
+    }
+
+    #[tokio::test]
+    async fn transcribe_rejects_undecodable_audio() {
+        let state = state_with_models(
+            "whisper-tiny",
+            &[(
+                "whisper-tiny",
+                crate::models::TestModelOutcome::Transcript("hello".to_string()),
+            )],
+        );
+        let multipart = multipart(&[("file", &b"not audio"[..])]).await;
+        let response = transcribe(State(state), HeaderMap::new(), multipart)
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(response).await;
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("Failed to decode audio: "));
+    }
+
+    #[tokio::test]
+    async fn transcribe_reports_model_failure_as_server_error() {
+        let state = state_with_models(
+            "whisper-tiny",
+            &[(
+                "whisper-tiny",
+                crate::models::TestModelOutcome::Failure("model exploded".to_string()),
+            )],
+        );
+        let wav = wav_bytes();
+        let multipart = multipart(&[("file", wav.as_slice())]).await;
+        let response = transcribe(State(state), HeaderMap::new(), multipart)
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = json_body(response).await;
+        assert_eq!(
+            body["error"]["message"],
+            "Transcription failed: model exploded"
+        );
+        assert_eq!(body["error"]["type"], "server_error");
+    }
+
+    #[tokio::test]
+    async fn transcribe_reports_task_panic_as_server_error() {
+        let state = state_with_models(
+            "whisper-tiny",
+            &[("whisper-tiny", crate::models::TestModelOutcome::Panic)],
+        );
+        let wav = wav_bytes();
+        let multipart = multipart(&[("file", wav.as_slice())]).await;
+        let response = transcribe(State(state), HeaderMap::new(), multipart)
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = json_body(response).await;
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("Task panicked: "));
+        assert_eq!(body["error"]["type"], "server_error");
+    }
+
+    #[tokio::test]
+    async fn transcribe_rejects_malformed_multipart() {
+        let state = state_with_models(
+            "whisper-tiny",
+            &[(
+                "whisper-tiny",
+                crate::models::TestModelOutcome::Transcript("hello".to_string()),
+            )],
+        );
+        let request = axum::http::Request::builder()
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(axum::body::Body::from(
+                "--test-boundary\r\nnot-a-header\r\n\r\n",
+            ))
+            .unwrap();
+        let multipart = Multipart::from_request(request, &()).await.unwrap();
+        let response = transcribe(State(state), HeaderMap::new(), multipart)
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(response).await;
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("Multipart error: "));
     }
 }
