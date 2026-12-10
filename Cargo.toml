@@ -62,10 +62,7 @@ candle-core = { git = "https://github.com/huggingface/candle.git", rev = "cfcbd7
 candle-nn = { git = "https://github.com/huggingface/candle.git", rev = "cfcbd7186d13271843ce7eb41d25659bd0835850", optional = true, features = ["metal"] }
 candle-transformers = { git = "https://github.com/huggingface/candle.git", rev = "cfcbd7186d13271843ce7eb41d25659bd0835850", optional = true, features = ["metal"] }
 
-[dependencies.candle-flash-attn]
-git = "https://github.com/huggingface/candle.git"
-rev = "cfcbd7186d13271843ce7eb41d25659bd0835850"
-optional = true
+candle-flash-attn = { git = "https://github.com/huggingface/candle.git", rev = "cfcbd7186d13271843ce7eb41d25659bd0835850", optional = true }
 
 [lints.rust]
 unsafe_code = "warn"
