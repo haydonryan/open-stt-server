@@ -1,5 +1,7 @@
 use std::process::Command;
 
+// Entrypoint behavior: without --model the binary exits 2 with a usage error,
+// which also kills mutants that replace `main` with `Ok(())`.
 #[test]
 fn binary_without_required_model_exits_with_usage_error() {
     let output = Command::new(env!("CARGO_BIN_EXE_open-stt-server"))
