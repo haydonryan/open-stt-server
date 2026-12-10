@@ -25,10 +25,14 @@ pub enum FlushMode {
     Disabled,
 }
 
+fn flush_cache_enabled(flush: FlushMode) -> bool {
+    flush == FlushMode::Enabled
+}
+
 impl Model {
     pub fn encoder_forward(&mut self, x: &Tensor, flush: FlushMode) -> candle_core::Result<Tensor> {
         match self {
-            Self::Normal(m) => m.encoder.forward(x, flush == FlushMode::Enabled),
+            Self::Normal(m) => m.encoder.forward(x, flush_cache_enabled(flush)),
         }
     }
 
@@ -39,7 +43,7 @@ impl Model {
         flush: FlushMode,
     ) -> candle_core::Result<Tensor> {
         match self {
-            Self::Normal(m) => m.decoder.forward(x, xa, flush == FlushMode::Enabled),
+            Self::Normal(m) => m.decoder.forward(x, xa, flush_cache_enabled(flush)),
         }
     }
 
@@ -151,12 +155,7 @@ impl WhisperModel {
     pub fn transcribe_audio(&mut self, audio_data: &[f32], sample_rate: u32) -> Result<String> {
         debug!("Transcribing audio with sample rate {sample_rate}Hz");
 
-        let audio = if sample_rate == SAMPLE_RATE {
-            audio_data.to_vec()
-        } else {
-            warn!("Audio sample rate is {sample_rate}Hz, resampling to {SAMPLE_RATE}Hz");
-            resample(audio_data, sample_rate, SAMPLE_RATE, ResampleQuality::Fast)?
-        };
+        let audio = prepare_audio(audio_data, sample_rate)?;
 
         let mel = audio::pcm_to_mel(&self.config, &audio, &self.mel_filters);
         let mel_len = mel.len();
@@ -165,7 +164,7 @@ impl WhisperModel {
             (
                 1,
                 self.config.num_mel_bins,
-                mel_len / self.config.num_mel_bins,
+                mel_frame_count(mel_len, self.config.num_mel_bins),
             ),
             &self.device,
         )
@@ -176,19 +175,15 @@ impl WhisperModel {
 
     fn run_segmented(&mut self, mel: &Tensor) -> Result<String> {
         let (_, _, content_frames) = mel.dims3()?;
-        let mut seek = 0;
         let mut all_text = Vec::new();
 
-        while seek < content_frames {
-            let segment_size = usize::min(content_frames - seek, MEL_FRAMES_PER_SEGMENT);
+        for (seek, segment_size) in segment_bounds(content_frames) {
             let mel_segment = mel.narrow(2, seek, segment_size)?;
             let segment_result = self.decode_with_fallback(&mel_segment)?;
 
-            if !segment_result.trim().is_empty() {
+            if segment_text_is_kept(&segment_result) {
                 all_text.push(segment_result);
             }
-
-            seek += segment_size;
         }
 
         Ok(all_text.join(" ").trim().to_string())
@@ -196,28 +191,15 @@ impl WhisperModel {
 
     fn decode_with_fallback(&mut self, mel_segment: &Tensor) -> Result<String> {
         let temperatures = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
-
-        for (i, &temperature) in temperatures.iter().enumerate() {
-            match self.decode_simple(mel_segment, temperature) {
-                Ok(result) if !result.trim().is_empty() && result.len() > 5 => {
-                    return Ok(result);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    if i == temperatures.len() - 1 {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-
-        Ok(String::new())
+        decode_with_fallback_results(&temperatures, |temperature| {
+            self.decode_simple(mel_segment, temperature)
+        })
     }
 
     fn decode_simple(&mut self, mel: &Tensor, temperature: f64) -> Result<String> {
         let audio_features = self.model.encoder_forward(mel, FlushMode::Enabled)?;
 
-        let sample_len = self.config.max_target_positions / 2;
+        let sample_len = decode_sample_len(self.config.max_target_positions);
         let mut tokens = vec![self.sot_token];
 
         if let Some(en_token) = self.tokenizer.token_to_id("<|en|>") {
@@ -230,11 +212,7 @@ impl WhisperModel {
         for i in 0..sample_len {
             let tokens_t = Tensor::new(tokens.as_slice(), mel.device())?;
             let tokens_t = tokens_t.unsqueeze(0)?;
-            let flush = if i == 0 {
-                FlushMode::Enabled
-            } else {
-                FlushMode::Disabled
-            };
+            let flush = decode_flush_mode(i);
             let ys = self
                 .model
                 .decoder_forward(&tokens_t, &audio_features, flush)?;
@@ -242,14 +220,14 @@ impl WhisperModel {
             let (_, seq_len, _) = ys.dims3()?;
             let logits = self
                 .model
-                .decoder_final_linear(&ys.i((..1, seq_len - 1..))?)?
+                .decoder_final_linear(&ys.i((..1, last_token_range(seq_len)))?)?
                 .i(0)?
                 .i(0)?;
 
             let logits = logits.broadcast_add(&self.suppress_tokens)?;
 
-            let next_token = if temperature > 0f64 {
-                let prs = softmax(&(&logits / temperature)?, 0)?;
+            let next_token = if temperature_needs_sampling(temperature) {
+                let prs = softmax(&apply_temperature(&logits, temperature)?, 0)?;
                 argmax(&prs.to_vec1()?)?
             } else {
                 argmax(&logits.to_vec1()?)?
@@ -257,7 +235,12 @@ impl WhisperModel {
 
             tokens.push(next_token);
 
-            if next_token == self.eot_token || tokens.len() > self.config.max_target_positions {
+            if should_stop_decoding(
+                next_token,
+                self.eot_token,
+                tokens.len(),
+                self.config.max_target_positions,
+            ) {
                 break;
             }
         }
@@ -269,6 +252,109 @@ impl WhisperModel {
 
         Ok(text.trim_start().to_string())
     }
+}
+
+fn prepare_audio(audio_data: &[f32], sample_rate: u32) -> Result<Vec<f32>> {
+    prepare_audio_with(audio_data, sample_rate, |samples, from, to| {
+        resample(samples, from, to, ResampleQuality::Fast)
+    })
+}
+
+fn prepare_audio_with<F>(
+    audio_data: &[f32],
+    sample_rate: u32,
+    mut resample_fn: F,
+) -> Result<Vec<f32>>
+where
+    F: FnMut(&[f32], u32, u32) -> Result<Vec<f32>>,
+{
+    if sample_rate == SAMPLE_RATE {
+        Ok(audio_data.to_vec())
+    } else {
+        warn!("Audio sample rate is {sample_rate}Hz, resampling to {SAMPLE_RATE}Hz");
+        resample_fn(audio_data, sample_rate, SAMPLE_RATE)
+    }
+}
+
+const fn mel_frame_count(mel_len: usize, num_mel_bins: usize) -> usize {
+    mel_len / num_mel_bins
+}
+
+fn segment_bounds(content_frames: usize) -> Vec<(usize, usize)> {
+    (0..content_frames)
+        .step_by(MEL_FRAMES_PER_SEGMENT)
+        .map(|seek| (seek, segment_size(content_frames, seek)))
+        .collect()
+}
+
+fn segment_size(content_frames: usize, seek: usize) -> usize {
+    usize::min(content_frames - seek, MEL_FRAMES_PER_SEGMENT)
+}
+
+fn segment_text_is_kept(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+const fn decode_sample_len(max_target_positions: usize) -> usize {
+    max_target_positions / 2
+}
+
+const fn decode_flush_mode(index: usize) -> FlushMode {
+    if index == 0 {
+        FlushMode::Enabled
+    } else {
+        FlushMode::Disabled
+    }
+}
+
+const fn last_token_range(seq_len: usize) -> std::ops::RangeFrom<usize> {
+    seq_len - 1..
+}
+
+fn temperature_needs_sampling(temperature: f64) -> bool {
+    temperature > 0f64
+}
+
+fn apply_temperature(logits: &Tensor, temperature: f64) -> candle_core::Result<Tensor> {
+    logits / temperature
+}
+
+fn acceptable_decode(result: &str) -> bool {
+    !result.trim().is_empty() && result.len() > 5
+}
+
+const fn is_final_temperature(index: usize, total: usize) -> bool {
+    index == total - 1
+}
+
+fn decode_with_fallback_results<F>(temperatures: &[f64], mut decode: F) -> Result<String>
+where
+    F: FnMut(f64) -> Result<String>,
+{
+    for (i, &temperature) in temperatures.iter().enumerate() {
+        match decode(temperature) {
+            Ok(result) if acceptable_decode(&result) => {
+                return Ok(result);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if is_final_temperature(i, temperatures.len()) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    Ok(String::new())
+}
+
+const fn should_stop_decoding(
+    next_token: u32,
+    eot_token: u32,
+    tokens_len: usize,
+    max_target_positions: usize,
+) -> bool {
+    next_token == eot_token || tokens_len > max_target_positions
 }
 
 /// Return the index of the maximum value in a float slice as a token id.
@@ -283,11 +369,362 @@ fn argmax(v: &[f32]) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::argmax;
+    use super::{
+        FlushMode, MEL_FRAMES_PER_SEGMENT, Model, SAMPLE_RATE, WhisperModel, acceptable_decode,
+        apply_temperature, argmax, decode_flush_mode, decode_sample_len,
+        decode_with_fallback_results, flush_cache_enabled, is_final_temperature, last_token_range,
+        mel_frame_count, prepare_audio, prepare_audio_with, segment_bounds, segment_size,
+        segment_text_is_kept, should_stop_decoding, temperature_needs_sampling,
+    };
+    use candle_core::{DType, Device, Tensor};
+    use candle_nn::VarBuilder;
+    use candle_transformers::models::whisper::{self as m, Config};
+    use tokenizers::Tokenizer;
+
+    const HELLO_TOKEN: usize = 6;
+
+    fn test_tokenizer() -> Tokenizer {
+        let json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 1, "content": "<|startoftranscript|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<|en|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 3, "content": "<|transcribe|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 4, "content": "<|notimestamps|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 5, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "<|startoftranscript|>": 1,
+                    "<|en|>": 2,
+                    "<|transcribe|>": 3,
+                    "<|notimestamps|>": 4,
+                    "<|endoftext|>": 5,
+                    "hello": 6,
+                    "world": 7,
+                    "bye": 8,
+                    "zero": 9
+                },
+                "unk_token": "<unk>"
+            }
+        }"#;
+        json.parse::<Tokenizer>().unwrap()
+    }
+
+    fn test_whisper_model() -> WhisperModel {
+        let device = Device::Cpu;
+        let config = Config {
+            num_mel_bins: 80,
+            max_source_positions: 1500,
+            d_model: 8,
+            encoder_attention_heads: 2,
+            encoder_layers: 1,
+            vocab_size: 10,
+            max_target_positions: 8,
+            decoder_attention_heads: 2,
+            decoder_layers: 1,
+            suppress_tokens: Vec::new(),
+        };
+        let vb = VarBuilder::zeros(DType::F32, &device);
+        let whisper = m::model::Whisper::load(&vb, config.clone()).unwrap();
+        let tokenizer = test_tokenizer();
+        let vocab_size = config.vocab_size;
+        let suppress_tokens = Tensor::from_vec(
+            (0..vocab_size)
+                .map(|index| {
+                    if index == HELLO_TOKEN {
+                        0f32
+                    } else {
+                        f32::NEG_INFINITY
+                    }
+                })
+                .collect::<Vec<_>>(),
+            (vocab_size,),
+            &device,
+        )
+        .unwrap();
+        let sot_token = tokenizer.token_to_id(m::SOT_TOKEN).unwrap();
+        let transcribe_token = tokenizer.token_to_id(m::TRANSCRIBE_TOKEN).unwrap();
+        let eot_token = tokenizer.token_to_id(m::EOT_TOKEN).unwrap();
+        let no_timestamps_token = tokenizer.token_to_id(m::NO_TIMESTAMPS_TOKEN).unwrap();
+        let mel_filter_len = config.num_mel_bins * 201;
+
+        WhisperModel {
+            model: Model::Normal(whisper),
+            tokenizer,
+            device,
+            config,
+            mel_filters: vec![0f32; mel_filter_len],
+            sot_token,
+            transcribe_token,
+            eot_token,
+            no_timestamps_token,
+            suppress_tokens,
+        }
+    }
+
+    fn test_mel(frames: usize) -> Tensor {
+        Tensor::zeros((1, 80, frames), DType::F32, &Device::Cpu).unwrap()
+    }
+
+    #[test]
+    fn flush_cache_enabled_maps_the_flush_mode() {
+        assert!(flush_cache_enabled(FlushMode::Enabled));
+        assert!(!flush_cache_enabled(FlushMode::Disabled));
+    }
+
+    #[test]
+    fn encoder_forward_runs_the_encoder_and_reports_its_shape() {
+        let mut model = test_whisper_model();
+        let features = model
+            .model
+            .encoder_forward(&test_mel(4), FlushMode::Enabled)
+            .unwrap();
+        assert_eq!(features.dims3().unwrap(), (1, 2, 8));
+    }
+
+    #[test]
+    fn decoder_forward_runs_the_decoder_and_reports_its_shape() {
+        let mut model = test_whisper_model();
+        let features = model
+            .model
+            .encoder_forward(&test_mel(4), FlushMode::Enabled)
+            .unwrap();
+        let tokens = Tensor::new(&[1u32, 2u32, 3u32, 4u32], &Device::Cpu)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let hidden = model
+            .model
+            .decoder_forward(&tokens, &features, FlushMode::Enabled)
+            .unwrap();
+        assert_eq!(hidden.dims3().unwrap(), (1, 4, 8));
+    }
+
+    #[test]
+    fn decoder_final_linear_projects_to_the_vocabulary_size() {
+        let model = test_whisper_model();
+        let hidden = Tensor::zeros((1, 1, 8), DType::F32, &Device::Cpu).unwrap();
+        let logits = model.model.decoder_final_linear(&hidden).unwrap();
+        assert_eq!(logits.dims3().unwrap(), (1, 1, 10));
+    }
+
+    #[test]
+    fn decode_simple_emits_only_unsuppressed_tokens_and_stops_at_the_target_length() {
+        let mut model = test_whisper_model();
+        let text = model.decode_simple(&test_mel(4), 0.0).unwrap();
+        assert_eq!(text, "hello hello hello hello");
+    }
+
+    #[test]
+    fn decode_with_fallback_accepts_a_non_empty_long_decode() {
+        let mut model = test_whisper_model();
+        let text = model.decode_with_fallback(&test_mel(4)).unwrap();
+        assert_eq!(text, "hello hello hello hello");
+    }
+
+    #[test]
+    fn decode_with_fallback_results_returns_the_first_acceptable_decode() {
+        let result = decode_with_fallback_results(&[0.0, 0.2], |temperature| {
+            Ok(if temperature > 0.0 {
+                "hello!".to_string()
+            } else {
+                "hi".to_string()
+            })
+        })
+        .unwrap();
+        assert_eq!(result, "hello!");
+    }
+
+    #[test]
+    fn decode_with_fallback_results_returns_empty_when_all_decodes_are_unacceptable() {
+        let result = decode_with_fallback_results(&[0.0, 0.2], |_| Ok("hi".to_string())).unwrap();
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn decode_with_fallback_results_returns_the_last_error() {
+        let result =
+            decode_with_fallback_results(&[0.0, 0.2], |_| Err(anyhow::anyhow!("decode failed")));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn decode_with_fallback_results_continues_past_early_errors() {
+        let result = decode_with_fallback_results(&[0.0, 0.2], |temperature| {
+            if temperature > 0.0 {
+                Ok("hello!".to_string())
+            } else {
+                Err(anyhow::anyhow!("early decode failed"))
+            }
+        })
+        .unwrap();
+        assert_eq!(result, "hello!");
+    }
+
+    #[test]
+    fn run_segmented_decodes_segments_and_joins_kept_text() {
+        let mut model = test_whisper_model();
+        let text = model.run_segmented(&test_mel(4)).unwrap();
+        assert_eq!(text, "hello hello hello hello");
+    }
+
+    #[test]
+    fn transcribe_audio_prepares_mel_and_dispatches_to_segmented_decoding() {
+        let mut model = test_whisper_model();
+        let audio = vec![0f32; 480];
+        let text = model.transcribe_audio(&audio, SAMPLE_RATE).unwrap();
+        assert_eq!(text, "hello hello hello hello");
+    }
+
+    #[test]
+    fn prepare_audio_copies_samples_at_the_native_rate() {
+        let samples = vec![0.5, -0.5, 0.25, -0.25, 0.0, 1.0];
+        let native = prepare_audio(&samples, SAMPLE_RATE).unwrap();
+        assert_eq!(native.len(), samples.len());
+        assert!(
+            native
+                .iter()
+                .zip(&samples)
+                .all(|(resampled, original)| resampled.to_bits() == original.to_bits())
+        );
+    }
+
+    #[test]
+    fn prepare_audio_resamples_samples_at_other_rates() {
+        let samples = vec![0.5, -0.5, 0.25, -0.25, 0.0, 1.0];
+        let resampled = prepare_audio(&samples, 8_000).unwrap();
+        assert!(resampled.len() > samples.len());
+    }
+
+    #[test]
+    fn prepare_audio_with_uses_the_native_copy_without_resampling() {
+        let samples = vec![0.5, -0.5];
+        let result = prepare_audio_with(&samples, SAMPLE_RATE, |_, _, _| Ok(vec![9.0])).unwrap();
+        assert_eq!(result.len(), samples.len());
+        assert_eq!(result[0].to_bits(), 0.5f32.to_bits());
+        assert_eq!(result[1].to_bits(), (-0.5f32).to_bits());
+    }
+
+    #[test]
+    fn prepare_audio_with_resamples_through_the_callback_at_other_rates() {
+        let samples = vec![0.5, -0.5];
+        let result = prepare_audio_with(&samples, 8_000, |_, from, to| {
+            assert_eq!(from, 8_000);
+            assert_eq!(to, SAMPLE_RATE);
+            Ok(vec![9.0])
+        })
+        .unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].to_bits(), 9.0f32.to_bits());
+    }
+
+    #[test]
+    fn mel_frame_count_divides_the_flat_mel_length_by_the_bin_count() {
+        assert_eq!(mel_frame_count(160, 80), 2);
+        assert_eq!(mel_frame_count(240_000, 80), 3000);
+    }
+
+    #[test]
+    fn segment_bounds_covers_each_segment_start_and_length() {
+        assert_eq!(segment_bounds(4), vec![(0, 4)]);
+        assert_eq!(segment_bounds(3000), vec![(0, MEL_FRAMES_PER_SEGMENT)]);
+        assert_eq!(
+            segment_bounds(6000),
+            vec![(0, MEL_FRAMES_PER_SEGMENT), (3000, MEL_FRAMES_PER_SEGMENT)]
+        );
+        assert_eq!(segment_bounds(0), Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn segment_size_caps_the_remaining_frames_at_the_segment_length() {
+        assert_eq!(segment_size(3000, 1000), 2000);
+        assert_eq!(segment_size(3000, 0), MEL_FRAMES_PER_SEGMENT);
+        assert_eq!(segment_size(500, 400), 100);
+    }
+
+    #[test]
+    fn segment_text_is_kept_only_for_non_blank_text() {
+        assert!(segment_text_is_kept("hello"));
+        assert!(segment_text_is_kept(" hello "));
+        assert!(!segment_text_is_kept(""));
+        assert!(!segment_text_is_kept("   "));
+    }
+
+    #[test]
+    fn decode_sample_len_halves_the_target_position_limit() {
+        assert_eq!(decode_sample_len(8), 4);
+        assert_eq!(decode_sample_len(5), 2);
+    }
+
+    #[test]
+    fn decode_flush_mode_enables_the_cache_flush_only_at_the_first_token() {
+        assert_eq!(decode_flush_mode(0), FlushMode::Enabled);
+        assert_eq!(decode_flush_mode(1), FlushMode::Disabled);
+        assert_eq!(decode_flush_mode(3), FlushMode::Disabled);
+    }
+
+    #[test]
+    fn last_token_range_selects_the_final_decoder_position() {
+        assert_eq!(last_token_range(4).start, 3);
+        assert_eq!(last_token_range(1).start, 0);
+        assert_eq!(last_token_range(8).start, 7);
+    }
+
+    #[test]
+    fn temperature_needs_sampling_only_above_zero() {
+        assert!(temperature_needs_sampling(0.1));
+        assert!(!temperature_needs_sampling(0.0));
+        assert!(!temperature_needs_sampling(-0.1));
+    }
+
+    #[test]
+    fn apply_temperature_divides_logits_by_the_temperature() {
+        let logits = Tensor::new(&[2.0f32, 4.0f32], &Device::Cpu).unwrap();
+        let scaled = apply_temperature(&logits, 2.0).unwrap();
+        let values = scaled.to_vec1::<f32>().unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0].to_bits(), 1.0f32.to_bits());
+        assert_eq!(values[1].to_bits(), 2.0f32.to_bits());
+    }
+
+    #[test]
+    fn acceptable_decode_requires_non_blank_text_longer_than_five_chars() {
+        assert!(!acceptable_decode(""));
+        assert!(!acceptable_decode("      "));
+        assert!(!acceptable_decode("hello"));
+        assert!(acceptable_decode("hello!"));
+        assert!(acceptable_decode(" hello "));
+    }
+
+    #[test]
+    fn is_final_temperature_only_matches_the_last_index() {
+        assert!(is_final_temperature(5, 6));
+        assert!(!is_final_temperature(4, 6));
+        assert!(!is_final_temperature(0, 6));
+    }
+
+    #[test]
+    fn should_stop_decoding_checks_eot_and_the_target_length() {
+        assert!(should_stop_decoding(5, 5, 4, 8));
+        assert!(!should_stop_decoding(6, 5, 4, 8));
+        assert!(!should_stop_decoding(6, 5, 8, 8));
+        assert!(should_stop_decoding(6, 5, 9, 8));
+    }
 
     #[test]
     fn argmax_selects_highest_scoring_token() {
         assert_eq!(argmax(&[0.1, 0.9, 0.4]).unwrap(), 1);
+        assert_eq!(argmax(&[0.9, 0.1, 0.4]).unwrap(), 0);
+        assert_eq!(argmax(&[0.1, 0.4, 0.9]).unwrap(), 2);
     }
 
     #[test]
