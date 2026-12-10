@@ -64,10 +64,36 @@ pub fn find_model_file<'a>(paths: &'a [PathBuf], filename: &str) -> Result<&'a P
         .ok_or_else(|| anyhow::anyhow!("{filename} not found in model files"))
 }
 
+/// Deterministic transcription outcome used by tests in place of a loaded model.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub enum TestModelOutcome {
+    Transcript(String),
+    Failure(String),
+    Panic,
+}
+
+#[cfg(test)]
+impl TestModelOutcome {
+    #[allow(
+        clippy::panic,
+        reason = "test stub must panic to exercise the spawn_blocking JoinError path"
+    )]
+    fn apply(&self) -> Result<String> {
+        match self {
+            Self::Transcript(text) => Ok(text.clone()),
+            Self::Failure(message) => Err(anyhow::anyhow!(message.clone())),
+            Self::Panic => std::panic::panic_any("test stub panic"),
+        }
+    }
+}
+
 #[cfg(feature = "candle")]
 pub enum ModelInstance {
     Whisper(Box<WhisperModel>),
     Voxtral(Box<VoxtralModel>),
+    #[cfg(test)]
+    TestStub(TestModelOutcome),
 }
 
 #[cfg(feature = "candle")]
@@ -77,6 +103,8 @@ impl ModelInstance {
         match self {
             Self::Whisper(m) => m.transcribe_audio(audio, sample_rate),
             Self::Voxtral(m) => m.transcribe_audio(audio, sample_rate),
+            #[cfg(test)]
+            Self::TestStub(outcome) => outcome.apply(),
         }
     }
 }
@@ -99,15 +127,21 @@ pub type SharedModel = Arc<Mutex<ModelInstance>>;
 #[cfg(not(feature = "candle"))]
 pub enum ModelInstance {
     Disabled,
+    #[cfg(test)]
+    TestStub(TestModelOutcome),
 }
 
 #[cfg(not(feature = "candle"))]
 impl ModelInstance {
     /// Transcribe raw PCM audio samples.
     pub fn transcribe(&mut self, _audio: &[f32], _sample_rate: u32) -> Result<String> {
-        Err(anyhow::anyhow!(
-            "Model support is disabled. Rebuild with the `candle` feature enabled."
-        ))
+        match self {
+            Self::Disabled => Err(anyhow::anyhow!(
+                "Model support is disabled. Rebuild with the `candle` feature enabled."
+            )),
+            #[cfg(test)]
+            Self::TestStub(outcome) => outcome.apply(),
+        }
     }
 }
 
