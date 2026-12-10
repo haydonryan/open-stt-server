@@ -158,3 +158,14 @@ pub fn load_model_blocking(
 
 #[cfg(not(feature = "candle"))]
 pub type SharedModel = Arc<Mutex<ModelInstance>>;
+
+#[cfg(all(test, feature = "candle"))]
+mod tests {
+    use super::{DevicePreference, select_device};
+
+    #[test]
+    fn force_cpu_preference_selects_cpu() {
+        let device = select_device(DevicePreference::ForceCpu).expect("CPU selection cannot fail");
+        assert!(device.is_cpu());
+    }
+}

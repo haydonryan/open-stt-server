@@ -353,3 +353,25 @@ fn parse_text_config(json: &serde_json::Value) -> Result<VoxtralLlamaConfig> {
         tie_word_embeddings: get_bool(text_json, "attention_bias", BoolDefault::False),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{BoolDefault, get_bool};
+    use serde_json::json;
+
+    #[test]
+    fn get_bool_reads_explicit_json_value() {
+        assert!(get_bool(&json!({"flag": true}), "flag", BoolDefault::False));
+        assert!(!get_bool(
+            &json!({"flag": false}),
+            "flag",
+            BoolDefault::True
+        ));
+    }
+
+    #[test]
+    fn get_bool_maps_enum_defaults_when_key_is_missing() {
+        assert!(get_bool(&json!({}), "flag", BoolDefault::True));
+        assert!(!get_bool(&json!({}), "flag", BoolDefault::False));
+    }
+}
