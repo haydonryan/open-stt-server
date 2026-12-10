@@ -6,3 +6,11 @@
 # the container's disk quota. Non-CUDA builds never invoke this wrapper.
 [env]
 NVCC = { value = "scripts/nvcc-tmpdir-wrapper.sh", relative = true }
+
+# Fetch git dependencies (candle at rev cfcbd718) with the git CLI instead of
+# libgit2. libgit2 follows the host `url.ssh://git@github.com/.insteadOf` rewrite
+# but its ssh-agent authentication fails in cargo-mutants scratch dirs, leaving
+# the candle revision unresolvable and every mutant unviable. The git CLI uses
+# the configured ssh identity/credential helper and resolves the pinned rev.
+[net]
+git-fetch-with-cli = true
