@@ -95,23 +95,23 @@ struct GitHubAsset {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("update") {
-        update().await?;
+    let args: Vec<String> = std::env::args().collect();
+    if update_requested(&args) {
+        let release_url =
+            format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
+        update(&release_url, &std::env::current_exe()?).await?;
         return Ok(());
     }
     let mut cfg: Config = argy::from_env();
     // argy cannot attach `env` to a repeating (Vec) option, so source the
     // OPEN_STT_MODELS comma-separated list manually (clap parity).
-    if cfg.models.is_empty()
-        && let Ok(raw) = std::env::var("OPEN_STT_MODELS")
-    {
-        for part in raw.split(',') {
-            let part = part.trim();
-            if !part.is_empty() {
-                cfg.models.push(part.parse().unwrap_or_else(|e| {
-                    eprintln!("error: invalid value in OPEN_STT_MODELS: {e}");
-                    std::process::exit(2);
-                }));
+    let env_value = std::env::var("OPEN_STT_MODELS").ok();
+    if let Some(raw) = models_env_raw(&cfg.models, env_value) {
+        match models_from_env(&raw) {
+            Ok(models) => cfg.models.extend(models),
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(2);
             }
         }
     }
@@ -182,6 +182,28 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn update_requested(args: &[String]) -> bool {
+    args.get(1).map(String::as_str) == Some("update")
+}
+
+fn models_env_raw(models: &[STTModel], env_value: Option<String>) -> Option<String> {
+    if models.is_empty() { env_value } else { None }
+}
+
+fn models_from_env(raw: &str) -> Result<Vec<STTModel>, String> {
+    let mut models = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if !part.is_empty() {
+            let model = part
+                .parse()
+                .map_err(|e| format!("error: invalid value in OPEN_STT_MODELS: {e}"))?;
+            models.push(model);
+        }
+    }
+    Ok(models)
+}
+
 const fn binary_name() -> &'static str {
     env!("CARGO_PKG_NAME")
 }
@@ -222,8 +244,7 @@ fn parse_release_version(tag_name: &str) -> Result<Version> {
     Ok(Version::parse(normalized)?)
 }
 
-async fn fetch_latest_release() -> Result<GitHubRelease> {
-    let url = format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
+async fn fetch_latest_release(url: &str) -> Result<GitHubRelease> {
     Ok(reqwest::Client::new()
         .get(url)
         .header(reqwest::header::USER_AGENT, "open-stt-server")
@@ -277,8 +298,7 @@ fn extract_release_asset(archive_path: &Path, output_path: &Path) -> Result<()> 
     anyhow::bail!("Binary not found in release archive");
 }
 
-fn install_binary(new_binary: &Path) -> Result<()> {
-    let current_exe = std::env::current_exe()?;
+fn install_binary(new_binary: &Path, current_exe: &Path) -> Result<()> {
     let current_dir = current_exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Failed to determine executable directory"))?;
@@ -291,16 +311,16 @@ fn install_binary(new_binary: &Path) -> Result<()> {
         perms.set_mode(0o755);
         fs::set_permissions(&temp_path, perms)?;
     }
-    fs::rename(&temp_path, &current_exe)?;
+    fs::rename(&temp_path, current_exe)?;
     Ok(())
 }
 
-async fn update() -> Result<()> {
+async fn update(release_url: &str, install_target: &Path) -> Result<()> {
     if cfg!(target_os = "windows") {
         anyhow::bail!("Self-update is not supported on Windows for this binary.");
     }
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let release = fetch_latest_release().await?;
+    let release = fetch_latest_release(release_url).await?;
     let latest = parse_release_version(&release.tag_name)?;
     if latest <= current {
         println!("Already on the latest version ({current})");
@@ -318,7 +338,7 @@ async fn update() -> Result<()> {
     let extracted = dir.path().join(binary_name());
     download_file(&asset.browser_download_url, &archive_path).await?;
     extract_release_asset(&archive_path, &extracted)?;
-    install_binary(&extracted)?;
+    install_binary(&extracted, install_target)?;
     println!("Updated {} from {} to {}", binary_name(), current, latest);
     Ok(())
 }
@@ -458,5 +478,378 @@ mod config_tests {
             log_level: "info".to_string(),
         };
         assert_eq!(config.effective_default_model(), STTModel::WhisperBase);
+    }
+}
+
+#[cfg(test)]
+mod self_update_tests {
+    use super::*;
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn zip_with_entry(name: &str, contents: &[u8]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(contents).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn tar_gz_with_entry(name: &str, contents: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_path(name).unwrap();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append(&header, contents).unwrap();
+            builder.finish().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let read = socket.read(&mut buf).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        request
+    }
+
+    async fn spawn_http_server(
+        payload: Vec<u8>,
+        status_line: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _peer) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let request_text = String::from_utf8_lossy(&request).to_lowercase();
+            let authorized = request_text.contains("user-agent: open-stt-server");
+            let (status, body) = if authorized {
+                (status_line, payload)
+            } else {
+                ("HTTP/1.1 403 Forbidden", Vec::new())
+            };
+            let headers = format!(
+                "{status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        });
+        (format!("http://{addr}/file"), handle)
+    }
+
+    async fn spawn_release_server(
+        tag_name: &str,
+        asset_names: &[String],
+        archive: Vec<u8>,
+        downloads: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tag_name = tag_name.to_string();
+        let asset_names = asset_names.to_vec();
+        let handle = tokio::spawn(async move {
+            let mut assets = Vec::new();
+            for name in &asset_names {
+                assets.push(format!(
+                    r#"{{"name":"{name}","browser_download_url":"http://{addr}/assets/{name}"}}"#
+                ));
+            }
+            let release_json = format!(
+                r#"{{"tag_name":"{tag_name}","assets":[{}]}}"#,
+                assets.join(",")
+            );
+            loop {
+                let Ok((mut socket, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let request = read_request(&mut socket).await;
+                let request_text = String::from_utf8_lossy(&request);
+                let first_line = request_text.lines().next().unwrap_or("");
+                let (found, body) = if first_line.contains("/releases/latest") {
+                    (true, release_json.clone().into_bytes())
+                } else if first_line.contains("/assets/") {
+                    downloads.fetch_add(1, Ordering::SeqCst);
+                    (true, archive.clone())
+                } else {
+                    (false, Vec::new())
+                };
+                let status = if found {
+                    "HTTP/1.1 200 OK"
+                } else {
+                    "HTTP/1.1 404 Not Found"
+                };
+                let headers = format!(
+                    "{status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        });
+        (format!("http://{addr}/releases/latest"), handle)
+    }
+
+    #[test]
+    fn binary_name_is_package_name() {
+        assert_eq!(binary_name(), "open-stt-server");
+    }
+
+    #[test]
+    fn target_triplet_and_archive_matches_host() {
+        let result = target_triplet_and_archive();
+        if cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "gnu"
+        )) {
+            assert_eq!(result.unwrap(), ("x86_64-unknown-linux-gnu", "tar.gz"));
+        } else if cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "musl"
+        )) {
+            assert_eq!(result.unwrap(), ("x86_64-unknown-linux-musl", "tar.gz"));
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            assert_eq!(result.unwrap(), ("aarch64-unknown-linux-gnu", "tar.gz"));
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            assert_eq!(result.unwrap(), ("x86_64-apple-darwin", "tar.gz"));
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(result.unwrap(), ("aarch64-apple-darwin", "tar.gz"));
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(result.unwrap(), ("x86_64-pc-windows-msvc", "zip"));
+        } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+            assert_eq!(result.unwrap(), ("aarch64-pc-windows-msvc", "zip"));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn parse_release_version_strips_v_prefix() {
+        assert_eq!(
+            parse_release_version("v1.2.3").unwrap(),
+            Version::new(1, 2, 3)
+        );
+        assert_eq!(
+            parse_release_version("1.2.3").unwrap(),
+            Version::new(1, 2, 3)
+        );
+    }
+
+    #[test]
+    fn parse_release_version_rejects_invalid_tags() {
+        assert!(parse_release_version("not-a-version").is_err());
+    }
+
+    #[tokio::test]
+    async fn download_file_writes_bytes_from_server() {
+        let payload = b"release archive bytes".to_vec();
+        let (url, server) = spawn_http_server(payload.clone(), "HTTP/1.1 200 OK").await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("asset.tar.gz");
+        download_file(&url, &dest).await.unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_file_returns_error_for_failed_status() {
+        let (url, server) =
+            spawn_http_server(Vec::new(), "HTTP/1.1 500 Internal Server Error").await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("asset.tar.gz");
+        assert!(download_file(&url, &dest).await.is_err());
+        assert!(!dest.exists());
+        server.abort();
+    }
+
+    #[test]
+    fn extract_release_asset_extracts_binary_from_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("release.zip");
+        let output = dir.path().join("extracted");
+        fs::write(
+            &archive,
+            zip_with_entry("release/open-stt-server", b"zip binary"),
+        )
+        .unwrap();
+        extract_release_asset(&archive, &output).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"zip binary");
+    }
+
+    #[test]
+    fn extract_release_asset_errors_when_zip_lacks_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("release.zip");
+        let output = dir.path().join("extracted");
+        fs::write(&archive, zip_with_entry("release/README.txt", b"no binary")).unwrap();
+        let err = extract_release_asset(&archive, &output).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Binary not found in release archive")
+        );
+    }
+
+    #[test]
+    fn extract_release_asset_extracts_binary_from_tar() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("release.tar.gz");
+        let output = dir.path().join("extracted");
+        fs::write(
+            &archive,
+            tar_gz_with_entry("open-stt-server", b"tar binary"),
+        )
+        .unwrap();
+        extract_release_asset(&archive, &output).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"tar binary");
+    }
+
+    #[test]
+    fn extract_release_asset_errors_when_tar_lacks_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("release.tar.gz");
+        let output = dir.path().join("extracted");
+        fs::write(&archive, tar_gz_with_entry("README.txt", b"no binary")).unwrap();
+        let err = extract_release_asset(&archive, &output).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Binary not found in release archive")
+        );
+    }
+
+    #[test]
+    fn install_binary_replaces_target_and_sets_executable_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("downloaded");
+        let target = dir.path().join("open-stt-server");
+        fs::write(&source, b"new executable").unwrap();
+        install_binary(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new executable");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        assert!(!dir.path().join("open-stt-server.new").exists());
+    }
+
+    #[test]
+    fn install_binary_errors_without_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("downloaded");
+        fs::write(&source, b"new executable").unwrap();
+        let err = install_binary(&source, Path::new("/")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to determine executable directory")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_installs_newer_release_from_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_target = dir.path().join("installed");
+        let (target_triplet, archive_ext) = target_triplet_and_archive().unwrap();
+        let asset_name = format!("{}-{target_triplet}.{archive_ext}", binary_name());
+        let archive = tar_gz_with_entry(binary_name(), b"updated binary");
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let (url, server) =
+            spawn_release_server("v9.9.9", &[asset_name], archive, Arc::clone(&downloads)).await;
+        update(&url, &install_target).await.unwrap();
+        assert_eq!(fs::read(&install_target).unwrap(), b"updated binary");
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn update_skips_when_already_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_target = dir.path().join("installed");
+        let (target_triplet, archive_ext) = target_triplet_and_archive().unwrap();
+        let asset_name = format!("{}-{target_triplet}.{archive_ext}", binary_name());
+        let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let (url, server) = spawn_release_server(
+            &current_tag,
+            &[asset_name],
+            Vec::new(),
+            Arc::clone(&downloads),
+        )
+        .await;
+        update(&url, &install_target).await.unwrap();
+        assert_eq!(downloads.load(Ordering::SeqCst), 0);
+        assert!(!install_target.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn update_errors_when_release_lacks_asset() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_target = dir.path().join("installed");
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let (url, server) =
+            spawn_release_server("v9.9.9", &[], Vec::new(), Arc::clone(&downloads)).await;
+        let err = update(&url, &install_target).await.unwrap_err();
+        assert!(err.to_string().contains("missing release asset"));
+        assert_eq!(downloads.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[test]
+    fn update_requested_detects_update_subcommand() {
+        assert!(update_requested(&[
+            "open-stt-server".to_string(),
+            "update".to_string()
+        ]));
+        assert!(!update_requested(&[
+            "open-stt-server".to_string(),
+            "serve".to_string()
+        ]));
+        assert!(!update_requested(&["open-stt-server".to_string()]));
+    }
+
+    #[test]
+    fn models_env_raw_returns_env_only_when_models_empty() {
+        assert_eq!(
+            models_env_raw(&[], Some("whisper-tiny".to_string())),
+            Some("whisper-tiny".to_string())
+        );
+        assert_eq!(
+            models_env_raw(&[STTModel::WhisperTiny], Some("whisper-base".to_string())),
+            None
+        );
+        assert_eq!(models_env_raw(&[], None), None);
+    }
+
+    #[test]
+    fn models_from_env_skips_empty_parts() {
+        let models = models_from_env(" whisper-tiny , , whisper-base ").unwrap();
+        assert_eq!(models, vec![STTModel::WhisperTiny, STTModel::WhisperBase]);
+    }
+
+    #[test]
+    fn models_from_env_rejects_invalid_models() {
+        let err = models_from_env("whisper-tiny,whisper-ultra").unwrap_err();
+        assert!(err.contains("invalid value in OPEN_STT_MODELS"));
     }
 }
