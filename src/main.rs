@@ -209,34 +209,34 @@ const fn binary_name() -> &'static str {
 }
 
 fn target_triplet_and_archive() -> Result<(&'static str, &'static str)> {
-    let target = if cfg!(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "gnu"
-    )) {
-        ("x86_64-unknown-linux-gnu", "tar.gz")
-    } else if cfg!(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "musl"
-    )) {
-        ("x86_64-unknown-linux-musl", "tar.gz")
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        ("aarch64-unknown-linux-gnu", "tar.gz")
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        ("x86_64-apple-darwin", "tar.gz")
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        ("aarch64-apple-darwin", "tar.gz")
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        ("x86_64-pc-windows-msvc", "zip")
-    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-        ("aarch64-pc-windows-msvc", "zip")
+    let env = if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
     } else {
-        return Err(anyhow::anyhow!(
-            "unsupported target platform for self-update"
-        ));
+        ""
     };
-    Ok(target)
+    target_triplet(std::env::consts::OS, std::env::consts::ARCH, env)
+}
+
+fn target_triplet(os: &str, arch: &str, env: &str) -> Result<(&'static str, &'static str)> {
+    match (os, arch) {
+        ("linux", "x86_64") => match env {
+            "gnu" => Ok(("x86_64-unknown-linux-gnu", "tar.gz")),
+            "musl" => Ok(("x86_64-unknown-linux-musl", "tar.gz")),
+            _ => Err(anyhow::anyhow!(
+                "unsupported target platform for self-update"
+            )),
+        },
+        ("linux", "aarch64") => Ok(("aarch64-unknown-linux-gnu", "tar.gz")),
+        ("macos", "x86_64") => Ok(("x86_64-apple-darwin", "tar.gz")),
+        ("macos", "aarch64") => Ok(("aarch64-apple-darwin", "tar.gz")),
+        ("windows", "x86_64") => Ok(("x86_64-pc-windows-msvc", "zip")),
+        ("windows", "aarch64") => Ok(("aarch64-pc-windows-msvc", "zip")),
+        _ => Err(anyhow::anyhow!(
+            "unsupported target platform for self-update"
+        )),
+    }
 }
 
 fn parse_release_version(tag_name: &str) -> Result<Version> {
@@ -851,5 +851,54 @@ mod self_update_tests {
     fn models_from_env_rejects_invalid_models() {
         let err = models_from_env("whisper-tiny,whisper-ultra").unwrap_err();
         assert!(err.contains("invalid value in OPEN_STT_MODELS"));
+    }
+}
+
+#[cfg(test)]
+mod target_triplet_tests {
+    use super::target_triplet;
+
+    #[test]
+    fn maps_supported_platforms() {
+        assert_eq!(
+            target_triplet("linux", "x86_64", "gnu").unwrap(),
+            ("x86_64-unknown-linux-gnu", "tar.gz")
+        );
+        assert_eq!(
+            target_triplet("linux", "x86_64", "musl").unwrap(),
+            ("x86_64-unknown-linux-musl", "tar.gz")
+        );
+        assert_eq!(
+            target_triplet("linux", "aarch64", "gnu").unwrap(),
+            ("aarch64-unknown-linux-gnu", "tar.gz")
+        );
+        assert_eq!(
+            target_triplet("macos", "x86_64", "").unwrap(),
+            ("x86_64-apple-darwin", "tar.gz")
+        );
+        assert_eq!(
+            target_triplet("macos", "aarch64", "").unwrap(),
+            ("aarch64-apple-darwin", "tar.gz")
+        );
+        assert_eq!(
+            target_triplet("windows", "x86_64", "msvc").unwrap(),
+            ("x86_64-pc-windows-msvc", "zip")
+        );
+        assert_eq!(
+            target_triplet("windows", "aarch64", "msvc").unwrap(),
+            ("aarch64-pc-windows-msvc", "zip")
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_platform() {
+        let err = target_triplet("freebsd", "x86_64", "gnu").unwrap_err();
+        assert!(err.to_string().contains("unsupported target platform"));
+    }
+
+    #[test]
+    fn rejects_unknown_linux_x86_64_env() {
+        let err = target_triplet("linux", "x86_64", "android").unwrap_err();
+        assert!(err.to_string().contains("unsupported target platform"));
     }
 }
