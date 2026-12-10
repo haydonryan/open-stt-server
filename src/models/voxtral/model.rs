@@ -82,10 +82,7 @@ impl VoxtralModel {
 
         let audio_token_id = config.audio_token_id;
 
-        let mel_bytes = include_bytes!("../data/melfilters128.bytes");
-        let mut mel_filters = vec![0f32; mel_bytes.len() / 4];
-        let mut cursor = Cursor::new(mel_bytes);
-        cursor.read_f32_into::<LittleEndian>(&mut mel_filters)?;
+        let mel_filters = load_mel_filters()?;
 
         info!("Voxtral model loaded successfully on {device:?}");
 
@@ -100,21 +97,8 @@ impl VoxtralModel {
     }
 
     pub fn transcribe_audio(&self, audio_data: &[f32], sample_rate: u32) -> Result<String> {
-        let audio = if sample_rate == SAMPLE_RATE {
-            audio_data.to_vec()
-        } else {
-            warn!("Audio sample rate is {sample_rate}Hz, resampling to {SAMPLE_RATE}Hz");
-            resample(audio_data, sample_rate, SAMPLE_RATE, ResampleQuality::Fast)?
-        };
-
-        let padded_audio = if audio.len() % CHUNK_SIZE != 0 {
-            let target_samples = ((audio.len() / CHUNK_SIZE) + 1) * CHUNK_SIZE;
-            let mut padded = audio;
-            padded.resize(target_samples, 0.0);
-            padded
-        } else {
-            audio
-        };
+        let audio = prepare_audio(audio_data, sample_rate)?;
+        let padded_audio = pad_audio_to_chunks(audio);
 
         let audio_features =
             audio::extract_features(&padded_audio, &self.mel_filters, &self.device)?;
@@ -129,6 +113,63 @@ impl VoxtralModel {
         )?;
 
         Ok(result)
+    }
+}
+
+fn load_mel_filters() -> Result<Vec<f32>> {
+    let mel_bytes = include_bytes!("../data/melfilters128.bytes");
+    let mut mel_filters = vec![0f32; mel_bytes.len() / 4];
+    let mut cursor = Cursor::new(mel_bytes);
+    cursor.read_f32_into::<LittleEndian>(&mut mel_filters)?;
+    Ok(mel_filters)
+}
+
+fn prepare_audio(audio_data: &[f32], sample_rate: u32) -> Result<Vec<f32>> {
+    if sample_rate == SAMPLE_RATE {
+        Ok(audio_data.to_vec())
+    } else {
+        warn!("Audio sample rate is {sample_rate}Hz, resampling to {SAMPLE_RATE}Hz");
+        resample(audio_data, sample_rate, SAMPLE_RATE, ResampleQuality::Fast)
+    }
+}
+
+fn pad_audio_to_chunks(mut audio: Vec<f32>) -> Vec<f32> {
+    if !audio.len().is_multiple_of(CHUNK_SIZE) {
+        let target_samples = ((audio.len() / CHUNK_SIZE) + 1) * CHUNK_SIZE;
+        audio.resize(target_samples, 0.0);
+    }
+    audio
+}
+
+fn build_input_tokens(batch_size: usize, audio_token_id: usize) -> Vec<u32> {
+    let mut input_tokens = Vec::new();
+    input_tokens.push(TOKEN_BOS);
+    input_tokens.push(TOKEN_INST_BEGIN);
+    input_tokens.push(TOKEN_BEGIN_AUDIO);
+
+    let num_audio_tokens = batch_size * TOKENS_PER_CHUNK;
+    for _ in 0..num_audio_tokens {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "audio_token_id is a tokenizer index bounded by the model vocabulary"
+        )]
+        input_tokens.push(audio_token_id as u32);
+    }
+
+    input_tokens.push(TOKEN_INST_END);
+    input_tokens.push(TOKEN_LANG);
+    input_tokens.push(TOKEN_COLON);
+    input_tokens.push(TOKEN_EN);
+    input_tokens.push(TOKEN_TRANSCRIBE);
+
+    input_tokens
+}
+
+fn generated_token_suffix(generated_tokens: &[u32], input_len: usize) -> &[u32] {
+    if generated_tokens.len() > input_len {
+        &generated_tokens[input_len..]
+    } else {
+        generated_tokens
     }
 }
 
@@ -153,27 +194,7 @@ fn transcribe_with_voxtral(
         ));
     }
 
-    let mut input_tokens = Vec::new();
-    input_tokens.push(TOKEN_BOS);
-    input_tokens.push(TOKEN_INST_BEGIN);
-    input_tokens.push(TOKEN_BEGIN_AUDIO);
-
-    let batch_size = audio_features.dim(0)?;
-    let num_audio_tokens = batch_size * TOKENS_PER_CHUNK;
-
-    for _ in 0..num_audio_tokens {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "audio_token_id is a tokenizer index bounded by the model vocabulary"
-        )]
-        input_tokens.push(audio_token_id as u32);
-    }
-
-    input_tokens.push(TOKEN_INST_END);
-    input_tokens.push(TOKEN_LANG);
-    input_tokens.push(TOKEN_COLON);
-    input_tokens.push(TOKEN_EN);
-    input_tokens.push(TOKEN_TRANSCRIBE);
+    let input_tokens = build_input_tokens(audio_features.dim(0)?, audio_token_id);
 
     let input_len = input_tokens.len();
     let input_ids = Tensor::new(input_tokens, device)?.unsqueeze(0)?;
@@ -190,11 +211,7 @@ fn transcribe_with_voxtral(
         .generate(&input_ids, Some(audio_features), config)
         .map_err(|e| anyhow::anyhow!("Failed to generate tokens: {e}"))?;
 
-    let new_tokens = if generated_tokens.len() > input_len {
-        &generated_tokens[input_len..]
-    } else {
-        &generated_tokens
-    };
+    let new_tokens = generated_token_suffix(&generated_tokens, input_len);
 
     let decoded_text = tokenizer
         .decode(new_tokens, tekken::SpecialTokenPolicy::Ignore)
@@ -356,8 +373,109 @@ fn parse_text_config(json: &serde_json::Value) -> Result<VoxtralLlamaConfig> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoolDefault, get_bool};
+    use super::{
+        BoolDefault, CHUNK_SIZE, MEL_BINS, SAMPLE_RATE, TOKEN_BEGIN_AUDIO, TOKEN_BOS, TOKEN_COLON,
+        TOKEN_EN, TOKEN_INST_BEGIN, TOKEN_INST_END, TOKEN_LANG, TOKEN_TRANSCRIBE, TOKENS_PER_CHUNK,
+        VoxtralModel, build_input_tokens, generated_token_suffix, get_bool, get_f64, get_str,
+        get_usize, load_mel_filters, load_model_config, load_model_weights, pad_audio_to_chunks,
+        parse_audio_config, parse_text_config, post_process_transcription, prepare_audio,
+        transcribe_with_voxtral,
+    };
+    use candle_core::{DType, Device, Tensor};
+    use candle_nn::VarBuilder;
+    use candle_transformers::models::voxtral::{
+        VoxtralCache, VoxtralConfig, VoxtralEncoderConfig, VoxtralForConditionalGeneration,
+        VoxtralLlamaConfig,
+    };
     use serde_json::json;
+    use tekken::Tekkenizer;
+    use tekken::config::{TokenInfo, TokenizerVersion};
+
+    fn test_voxtral_parts() -> (
+        VoxtralForConditionalGeneration,
+        Tekkenizer,
+        VoxtralCache,
+        Device,
+    ) {
+        let device = Device::Cpu;
+        let audio_config = VoxtralEncoderConfig {
+            vocab_size: 8,
+            hidden_size: 8,
+            intermediate_size: 8,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 4,
+            scale_embedding: false,
+            activation_function: "gelu".to_string(),
+            num_mel_bins: 64,
+            max_source_positions: 8,
+            initializer_range: 0.02,
+            attention_dropout: 0.0,
+            dropout: 0.0,
+            layerdrop: 0.0,
+            activation_dropout: 0.0,
+        };
+        let text_config = VoxtralLlamaConfig {
+            hidden_size: 8,
+            intermediate_size: 8,
+            vocab_size: 8,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: Some(4),
+            use_flash_attn: false,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            max_position_embeddings: 8,
+            tie_word_embeddings: false,
+        };
+        let config = VoxtralConfig {
+            audio_config,
+            text_config,
+            audio_token_id: 24,
+            projector_hidden_act: "gelu".to_string(),
+        };
+        let vb = VarBuilder::zeros(DType::F32, &device);
+        let model = VoxtralForConditionalGeneration::new(&config, vb).unwrap();
+        let cache = VoxtralCache::new(true, DType::F32, &config.text_config, &device).unwrap();
+        let tokenizer = Tekkenizer::new(
+            vec![TokenInfo {
+                rank: 0,
+                token_bytes: "AA==".to_string(),
+                token_str: None,
+            }],
+            &Vec::new(),
+            r"\S+",
+            1,
+            0,
+            TokenizerVersion::V7,
+            None,
+        )
+        .unwrap();
+        (model, tokenizer, cache, device)
+    }
+
+    #[test]
+    fn get_usize_reads_explicit_value_and_defaults_missing_keys() {
+        assert_eq!(get_usize(&json!({"layers": 42}), "layers", 7), 42);
+        assert_eq!(get_usize(&json!({}), "layers", 7), 7);
+        assert_eq!(get_usize(&json!({"layers": "42"}), "layers", 7), 7);
+    }
+
+    #[test]
+    fn get_f64_reads_explicit_value_and_defaults_missing_keys() {
+        assert_eq!(get_f64(&json!({"dropout": 0.25}), "dropout", 2.5), 0.25);
+        assert_eq!(get_f64(&json!({}), "dropout", 2.5), 2.5);
+        assert_eq!(get_f64(&json!({"dropout": "0.25"}), "dropout", 2.5), 2.5);
+    }
+
+    #[test]
+    fn get_str_reads_explicit_value_and_defaults_missing_keys() {
+        assert_eq!(get_str(&json!({"act": "relu"}), "act", "gelu"), "relu");
+        assert_eq!(get_str(&json!({}), "act", "gelu"), "gelu");
+        assert_eq!(get_str(&json!({"act": 1}), "act", "gelu"), "gelu");
+    }
 
     #[test]
     fn get_bool_reads_explicit_json_value() {
@@ -373,5 +491,329 @@ mod tests {
     fn get_bool_maps_enum_defaults_when_key_is_missing() {
         assert!(get_bool(&json!({}), "flag", BoolDefault::True));
         assert!(!get_bool(&json!({}), "flag", BoolDefault::False));
+    }
+
+    #[test]
+    fn load_mel_filters_reads_the_128_bin_filter_table() {
+        let filters = load_mel_filters().unwrap();
+        assert_eq!(filters.len(), MEL_BINS * 201);
+        assert!(filters.iter().any(|&value| value != 0.0));
+    }
+
+    #[test]
+    fn prepare_audio_copies_samples_at_the_native_rate() {
+        let samples = vec![0.5, -0.5, 0.25];
+        assert_eq!(prepare_audio(&samples, SAMPLE_RATE).unwrap(), samples);
+    }
+
+    #[test]
+    fn prepare_audio_resamples_samples_at_other_rates() {
+        let samples = vec![0.5, -0.5, 0.25];
+        let resampled = prepare_audio(&samples, 8_000).unwrap();
+        assert_ne!(resampled.len(), samples.len());
+        assert!(resampled.len() > samples.len());
+    }
+
+    #[test]
+    fn pad_audio_to_chunks_keeps_exact_chunk_multiples() {
+        assert_eq!(pad_audio_to_chunks(vec![1.0; CHUNK_SIZE]).len(), CHUNK_SIZE);
+        assert_eq!(
+            pad_audio_to_chunks(vec![1.0; 2 * CHUNK_SIZE]).len(),
+            2 * CHUNK_SIZE
+        );
+    }
+
+    #[test]
+    fn pad_audio_to_chunks_pads_partial_chunks_with_zeros() {
+        let partial = vec![1.0; CHUNK_SIZE + 1];
+        let padded = pad_audio_to_chunks(partial);
+        assert_eq!(padded.len(), 2 * CHUNK_SIZE);
+        assert!(padded[CHUNK_SIZE + 1..].iter().all(|&value| value == 0.0));
+
+        let partial = vec![1.0; 2 * CHUNK_SIZE + 1];
+        assert_eq!(pad_audio_to_chunks(partial).len(), 3 * CHUNK_SIZE);
+    }
+
+    #[test]
+    fn build_input_tokens_places_prompt_tokens_around_audio_ids() {
+        let tokens = build_input_tokens(1, 24);
+        assert_eq!(tokens.len(), 3 + TOKENS_PER_CHUNK + 5);
+        assert_eq!(
+            tokens[..3],
+            [TOKEN_BOS, TOKEN_INST_BEGIN, TOKEN_BEGIN_AUDIO]
+        );
+        assert!(
+            tokens[3..3 + TOKENS_PER_CHUNK]
+                .iter()
+                .all(|&token| token == 24)
+        );
+        assert_eq!(
+            tokens[3 + TOKENS_PER_CHUNK..],
+            [
+                TOKEN_INST_END,
+                TOKEN_LANG,
+                TOKEN_COLON,
+                TOKEN_EN,
+                TOKEN_TRANSCRIBE
+            ]
+        );
+
+        let tokens = build_input_tokens(2, 24);
+        assert_eq!(tokens.len(), 3 + 2 * TOKENS_PER_CHUNK + 5);
+        assert_eq!(
+            tokens.iter().filter(|&&token| token == 24).count(),
+            2 * TOKENS_PER_CHUNK
+        );
+    }
+
+    #[test]
+    fn generated_token_suffix_skips_the_prompt_tokens() {
+        assert_eq!(
+            generated_token_suffix(&[1, 2, 3, 4, 5], 3).to_vec(),
+            vec![4, 5]
+        );
+        assert_eq!(
+            generated_token_suffix(&[1, 2, 3], 3).to_vec(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(generated_token_suffix(&[1, 2], 3).to_vec(), vec![1, 2]);
+    }
+
+    #[test]
+    fn post_process_trims_and_collapses_whitespace() {
+        assert_eq!(
+            post_process_transcription("  hello   world  "),
+            Some("hello world".to_string())
+        );
+    }
+
+    #[test]
+    fn post_process_strips_mixed_and_single_leading_quotes() {
+        assert_eq!(
+            post_process_transcription("\"'hello"),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            post_process_transcription("'\"hello"),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            post_process_transcription("'hello"),
+            Some("hello".to_string())
+        );
+    }
+
+    #[test]
+    fn post_process_removes_quote_space_artifacts() {
+        assert_eq!(
+            post_process_transcription("hello \"' world '\" there"),
+            Some("hello world there".to_string())
+        );
+    }
+
+    #[test]
+    fn post_process_returns_none_for_empty_or_period_text() {
+        assert_eq!(post_process_transcription(""), None);
+        assert_eq!(post_process_transcription("   "), None);
+        assert_eq!(post_process_transcription("."), None);
+    }
+
+    #[test]
+    fn post_process_trims_trailing_quotes() {
+        assert_eq!(
+            post_process_transcription("hello'"),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            post_process_transcription("hello\""),
+            Some("hello".to_string())
+        );
+    }
+
+    #[test]
+    fn load_model_config_reads_every_config_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let audio = json!({
+            "vocab_size": 7,
+            "hidden_size": 9,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 3,
+            "num_key_value_heads": 1,
+            "intermediate_size": 11,
+            "dropout": 0.1,
+            "attention_dropout": 0.2,
+            "activation_dropout": 0.3,
+            "activation_function": "relu",
+            "max_source_positions": 13,
+            "layerdrop": 0.4,
+            "initializer_range": 0.5,
+            "scale_embedding": true,
+            "num_mel_bins": 128,
+            "head_dim": 64
+        });
+        let text = json!({
+            "vocab_size": 17,
+            "hidden_size": 19,
+            "intermediate_size": 23,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 5,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 12345.0,
+            "max_position_embeddings": 29,
+            "attention_bias": true
+        });
+        let config_json = json!({
+            "audio_token_id": 99,
+            "projector_hidden_act": "relu",
+            "audio_config": audio,
+            "text_config": text
+        });
+        std::fs::write(&path, serde_json::to_string(&config_json).unwrap()).unwrap();
+
+        let config = load_model_config(&path).unwrap();
+        assert_eq!(config.audio_token_id, 99);
+        assert_eq!(config.projector_hidden_act, "relu");
+        assert_eq!(config.audio_config.hidden_size, 9);
+        assert_eq!(config.text_config.hidden_size, 19);
+    }
+
+    #[test]
+    fn load_model_config_reports_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{").unwrap();
+        let err = load_model_config(&path).unwrap_err();
+        assert!(err.to_string().contains("Failed to parse config.json"));
+    }
+
+    #[test]
+    fn parse_audio_config_reads_every_field() {
+        let audio = json!({
+            "vocab_size": 7,
+            "hidden_size": 9,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 3,
+            "num_key_value_heads": 1,
+            "intermediate_size": 11,
+            "dropout": 0.1,
+            "attention_dropout": 0.2,
+            "activation_dropout": 0.3,
+            "activation_function": "relu",
+            "max_source_positions": 13,
+            "layerdrop": 0.4,
+            "initializer_range": 0.5,
+            "scale_embedding": true,
+            "num_mel_bins": 128,
+            "head_dim": 64
+        });
+        let config = parse_audio_config(&json!({"audio_config": audio})).unwrap();
+        assert_eq!(config.vocab_size, 7);
+        assert_eq!(config.hidden_size, 9);
+        assert_eq!(config.num_hidden_layers, 2);
+        assert_eq!(config.num_attention_heads, 3);
+        assert_eq!(config.num_key_value_heads, 1);
+        assert_eq!(config.intermediate_size, 11);
+        assert_eq!(config.dropout, 0.1);
+        assert_eq!(config.attention_dropout, 0.2);
+        assert_eq!(config.activation_dropout, 0.3);
+        assert_eq!(config.activation_function, "relu");
+        assert_eq!(config.max_source_positions, 13);
+        assert_eq!(config.layerdrop, 0.4);
+        assert_eq!(config.initializer_range, 0.5);
+        assert!(config.scale_embedding);
+        assert_eq!(config.num_mel_bins, 128);
+        assert_eq!(config.head_dim, 64);
+    }
+
+    #[test]
+    fn parse_audio_config_reports_missing_section() {
+        let err = parse_audio_config(&json!({})).unwrap_err();
+        assert!(err.to_string().contains("Missing audio_config"));
+    }
+
+    #[test]
+    fn parse_text_config_reads_every_field() {
+        let text = json!({
+            "vocab_size": 17,
+            "hidden_size": 19,
+            "intermediate_size": 23,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 5,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 12345.0,
+            "max_position_embeddings": 29,
+            "attention_bias": true
+        });
+        let config = parse_text_config(&json!({"text_config": text})).unwrap();
+        assert_eq!(config.vocab_size, 17);
+        assert_eq!(config.hidden_size, 19);
+        assert_eq!(config.intermediate_size, 23);
+        assert_eq!(config.num_hidden_layers, 3);
+        assert_eq!(config.num_attention_heads, 5);
+        assert_eq!(config.num_key_value_heads, 2);
+        assert_eq!(config.head_dim, Some(8));
+        assert_eq!(config.rms_norm_eps, 1e-6);
+        assert_eq!(config.rope_theta, 12345.0);
+        assert_eq!(config.max_position_embeddings, 29);
+        assert_eq!(config.use_flash_attn, cfg!(feature = "flash-attn"));
+        assert!(config.tie_word_embeddings);
+    }
+
+    #[test]
+    fn parse_text_config_reports_missing_section() {
+        let err = parse_text_config(&json!({})).unwrap_err();
+        assert!(err.to_string().contains("Missing text_config"));
+    }
+
+    #[test]
+    fn parse_text_config_defaults_missing_fields() {
+        let config = parse_text_config(&json!({"text_config": {"attention_bias": false}})).unwrap();
+        assert_eq!(config.vocab_size, 131_072);
+        assert_eq!(config.head_dim, None);
+        assert!(!config.tie_word_embeddings);
+    }
+
+    #[test]
+    fn load_model_weights_errors_for_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec![dir.path().join("missing.safetensors")];
+        assert!(load_model_weights(&files, &Device::Cpu).is_err());
+    }
+
+    #[test]
+    fn transcribe_with_voxtral_rejects_non_3d_features() {
+        let (model, tokenizer, cache, device) = test_voxtral_parts();
+        let features = Tensor::zeros((1, MEL_BINS), DType::F32, &device).unwrap();
+        let err = transcribe_with_voxtral(&model, &tokenizer, &features, 24, &device, &cache)
+            .unwrap_err();
+        assert!(err.to_string().contains("must be 3D tensor"));
+    }
+
+    #[test]
+    fn transcribe_with_voxtral_rejects_wrong_mel_bin_count() {
+        let (model, tokenizer, cache, device) = test_voxtral_parts();
+        let features = Tensor::zeros((1, 64, 3_000), DType::F32, &device).unwrap();
+        let err = transcribe_with_voxtral(&model, &tokenizer, &features, 24, &device, &cache)
+            .unwrap_err();
+        assert!(err.to_string().contains("128 mel bins"));
+    }
+
+    #[test]
+    fn transcribe_audio_reports_model_generation_errors() {
+        let (model, tokenizer, cache, device) = test_voxtral_parts();
+        let voxtral = VoxtralModel {
+            model,
+            tokenizer,
+            device,
+            audio_token_id: 24,
+            mel_filters: load_mel_filters().unwrap(),
+            cache,
+        };
+        assert!(voxtral.transcribe_audio(&[], SAMPLE_RATE).is_err());
     }
 }
