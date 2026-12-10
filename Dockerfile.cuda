@@ -1,5 +1,5 @@
 # ─── Stage 1: Builder ────────────────────────────────────────────────────────
-FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS builder
+FROM nvidia/cuda:13.5.0-devel-ubuntu24.04 AS builder
 
 # Install Rust and build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -10,9 +10,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Rust
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+# Install the Rust toolchain pinned by rust-toolchain.toml
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1
 ENV PATH="/root/.cargo/bin:${PATH}"
+
+# cudarc 0.19.10 exposes CUDA 13.4 bindings; CUDA 13.5 is minor-version
+# compatible with the 13.4 API, so build against the newest supported bindings.
+ENV CUDARC_CUDA_VERSION=13040
 
 WORKDIR /build
 
@@ -27,7 +31,8 @@ RUN mkdir -p src \
     && rm -rf src
 
 # Copy real source and build with CUDA support
-# CUDA_COMPUTE_CAP is needed since GPU isn't available during build
+# CUDA_COMPUTE_CAP is needed since GPU isn't available during build.
+# Use 86 for Ampere/Ada (default) and 120 for Blackwell (sm_120a).
 COPY src ./src
 ARG CUDA_COMPUTE_CAP=86
 ENV CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}
@@ -35,7 +40,7 @@ RUN touch src/main.rs \
     && cargo build --release --features cuda
 
 # ─── Stage 2: Runtime ────────────────────────────────────────────────────────
-FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+FROM nvidia/cuda:13.5.0-runtime-ubuntu24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \

@@ -199,12 +199,13 @@ OPEN_STT_API_KEY=secret ./target/release/open-stt-server --model whisper-small -
 
 > **Note:** Metal (Apple Silicon GPU) acceleration is not available in Docker. macOS Docker does not support GPU passthrough for Metal. To use Metal acceleration, build and run natively on macOS with `--features metal`.
 
-Two image variants are provided.
+Three image variants are provided.
 
 | Variant | Dockerfile | Base | Notes |
 |---|---|---|---|
 | Debian slim | `Dockerfile.debian` | `debian:bookworm-slim` | Best compatibility |
 | Alpine | `Dockerfile.alpine` | `alpine:3.21` | Smaller final image |
+| CUDA | `Dockerfile.cuda` | `nvidia/cuda:13.5.0-devel-ubuntu24.04` / `nvidia/cuda:13.5.0-runtime-ubuntu24.04` | GPU acceleration on Ubuntu 24.04; see `docs/cuda.md` |
 
 ### Build manually
 
@@ -214,6 +215,12 @@ docker build -f Dockerfile.debian -t open-stt-server:debian .
 
 # Alpine
 docker build -f Dockerfile.alpine -t open-stt-server:alpine .
+
+# CUDA (Ampere/Ada PTX target sm_86)
+docker build -f Dockerfile.cuda --build-arg CUDA_COMPUTE_CAP=86 -t open-stt-server:cuda .
+
+# CUDA for Blackwell (PTX target sm_120a)
+docker build -f Dockerfile.cuda --build-arg CUDA_COMPUTE_CAP=120 -t open-stt-server:cuda-blackwell .
 ```
 
 ### Run manually
@@ -224,11 +231,18 @@ docker run -p 8080:8080 \
   -e OPEN_STT_MODELS=whisper-base \
   -e OPEN_STT_DOWNLOAD=true \
   open-stt-server:debian
+
+# CUDA requires the NVIDIA container runtime and a GPU
+docker run --gpus all -p 8080:8080 \
+  -v hf_cache:/root/.cache/huggingface \
+  -e OPEN_STT_MODELS=whisper-base \
+  -e OPEN_STT_DOWNLOAD=true \
+  open-stt-server:cuda
 ```
 
 ### Docker Compose
 
-A `docker-compose.yml` is included with both variants available as profiles.
+A `docker-compose.yml` is included with all variants available as profiles.
 
 ```bash
 # Start the Debian variant (default)
@@ -236,6 +250,9 @@ docker compose --profile default up
 
 # Start the Alpine variant
 docker compose --profile alpine up
+
+# Start the CUDA variant (default CUDA_COMPUTE_CAP=86; set 120 for Blackwell)
+CUDA_COMPUTE_CAP=120 docker compose --profile cuda up --build
 
 # Override the model and port
 OPEN_STT_MODELS=whisper-small OPEN_STT_PORT=9000 docker compose --profile default up
