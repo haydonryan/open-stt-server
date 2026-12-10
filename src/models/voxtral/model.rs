@@ -244,8 +244,7 @@ fn load_model_weights<'a>(model_files: &'a [PathBuf], device: &Device) -> Result
     let dtype = DType::F16;
     info!("Loading {} safetensors files...", model_files.len());
     // SAFETY: `from_mmaped_safetensors` requires the mapped weights files to stay
-    // immutable for the lifetime of the returned `VarBuilder`; model weights are
-    // read-only cache files owned by this process and are not modified after mapping.
+    // immutable for the `VarBuilder` lifetime; weights are read-only cache files.
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(model_files, dtype, device)? };
     Ok(vb)
 }
