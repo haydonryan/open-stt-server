@@ -97,8 +97,7 @@ impl WhisperModel {
 
         info!("Loading model weights...");
         // SAFETY: `from_mmaped_safetensors` requires the mapped weights file to stay
-        // immutable for the lifetime of the returned `VarBuilder`; model weights are
-        // read-only cache files owned by this process and are not modified after mapping.
+        // immutable for the `VarBuilder` lifetime; weights are read-only cache files.
         let vb = unsafe {
             VarBuilder::from_mmaped_safetensors(&[weights_path], m::DTYPE, &device)
                 .context("Failed to load model weights")?
