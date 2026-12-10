@@ -112,29 +112,164 @@ impl FromStr for STTModel {
 mod tests {
     use super::*;
 
+    const ALL_MODELS: [STTModel; 17] = [
+        STTModel::WhisperTiny,
+        STTModel::WhisperTinyEn,
+        STTModel::WhisperBase,
+        STTModel::WhisperBaseEn,
+        STTModel::WhisperSmall,
+        STTModel::WhisperSmallEn,
+        STTModel::WhisperMedium,
+        STTModel::WhisperMediumEn,
+        STTModel::WhisperLarge,
+        STTModel::WhisperLargeV2,
+        STTModel::WhisperLargeV3,
+        STTModel::WhisperLargeV3Turbo,
+        STTModel::WhisperDistilMediumEn,
+        STTModel::WhisperDistilLargeV2,
+        STTModel::WhisperDistilLargeV3,
+        STTModel::VoxtralMini,
+        STTModel::VoxtralSmall,
+    ];
+
+    const MODEL_NAMES: [(STTModel, &str); 17] = [
+        (STTModel::WhisperTiny, "whisper-tiny"),
+        (STTModel::WhisperTinyEn, "whisper-tiny.en"),
+        (STTModel::WhisperBase, "whisper-base"),
+        (STTModel::WhisperBaseEn, "whisper-base.en"),
+        (STTModel::WhisperSmall, "whisper-small"),
+        (STTModel::WhisperSmallEn, "whisper-small.en"),
+        (STTModel::WhisperMedium, "whisper-medium"),
+        (STTModel::WhisperMediumEn, "whisper-medium.en"),
+        (STTModel::WhisperLarge, "whisper-large"),
+        (STTModel::WhisperLargeV2, "whisper-large-v2"),
+        (STTModel::WhisperLargeV3, "whisper-large-v3"),
+        (STTModel::WhisperLargeV3Turbo, "whisper-large-v3-turbo"),
+        (STTModel::WhisperDistilMediumEn, "whisper-distil-medium.en"),
+        (STTModel::WhisperDistilLargeV2, "whisper-distil-large-v2"),
+        (STTModel::WhisperDistilLargeV3, "whisper-distil-large-v3"),
+        (STTModel::VoxtralMini, "voxtral-mini"),
+        (STTModel::VoxtralSmall, "voxtral-small"),
+    ];
+
+    const MODEL_REPOS: [(STTModel, &str); 17] = [
+        (STTModel::WhisperTiny, "openai/whisper-tiny"),
+        (STTModel::WhisperTinyEn, "openai/whisper-tiny.en"),
+        (STTModel::WhisperBase, "openai/whisper-base"),
+        (STTModel::WhisperBaseEn, "openai/whisper-base.en"),
+        (STTModel::WhisperSmall, "openai/whisper-small"),
+        (STTModel::WhisperSmallEn, "openai/whisper-small.en"),
+        (STTModel::WhisperMedium, "openai/whisper-medium"),
+        (STTModel::WhisperMediumEn, "openai/whisper-medium.en"),
+        (STTModel::WhisperLarge, "openai/whisper-large"),
+        (STTModel::WhisperLargeV2, "openai/whisper-large-v2"),
+        (STTModel::WhisperLargeV3, "openai/whisper-large-v3"),
+        (
+            STTModel::WhisperLargeV3Turbo,
+            "openai/whisper-large-v3-turbo",
+        ),
+        (
+            STTModel::WhisperDistilMediumEn,
+            "distil-whisper/distil-medium.en",
+        ),
+        (
+            STTModel::WhisperDistilLargeV2,
+            "distil-whisper/distil-large-v2",
+        ),
+        (
+            STTModel::WhisperDistilLargeV3,
+            "distil-whisper/distil-large-v3",
+        ),
+        (STTModel::VoxtralMini, "mistralai/Voxtral-Mini-3B-2507"),
+        (STTModel::VoxtralSmall, "mistralai/Voxtral-Small-24B-2507"),
+    ];
+
     #[test]
-    fn parses_openai_alias() {
-        let parsed = "whisper-1".parse::<STTModel>().expect("alias should parse");
-        assert_eq!(parsed, STTModel::WhisperTiny);
+    fn parses_every_supported_name_and_alias() {
+        let cases: [(&str, STTModel); 18] = [
+            ("whisper-1", STTModel::WhisperTiny),
+            ("whisper-tiny", STTModel::WhisperTiny),
+            ("whisper-tiny.en", STTModel::WhisperTinyEn),
+            ("whisper-base", STTModel::WhisperBase),
+            ("whisper-base.en", STTModel::WhisperBaseEn),
+            ("whisper-small", STTModel::WhisperSmall),
+            ("whisper-small.en", STTModel::WhisperSmallEn),
+            ("whisper-medium", STTModel::WhisperMedium),
+            ("whisper-medium.en", STTModel::WhisperMediumEn),
+            ("whisper-large", STTModel::WhisperLarge),
+            ("whisper-large-v2", STTModel::WhisperLargeV2),
+            ("whisper-large-v3", STTModel::WhisperLargeV3),
+            ("whisper-large-v3-turbo", STTModel::WhisperLargeV3Turbo),
+            ("whisper-distil-medium.en", STTModel::WhisperDistilMediumEn),
+            ("whisper-distil-large-v2", STTModel::WhisperDistilLargeV2),
+            ("whisper-distil-large-v3", STTModel::WhisperDistilLargeV3),
+            ("voxtral-mini", STTModel::VoxtralMini),
+            ("voxtral-small", STTModel::VoxtralSmall),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                input.parse::<STTModel>().unwrap(),
+                expected,
+                "input {input}"
+            );
+        }
     }
 
     #[test]
     fn rejects_unknown_model() {
-        let err = "whisper-ultra".parse::<STTModel>().unwrap_err();
-        assert!(err.contains("Unknown model"));
+        for input in [
+            "whisper-ultra",
+            "",
+            "Whisper-Base",
+            "voxtral-medium",
+            "whisper-1 ",
+        ] {
+            let err = input.parse::<STTModel>().unwrap_err();
+            assert_eq!(err, format!("Unknown model: {input}"));
+        }
     }
 
     #[test]
-    fn voxtral_detection() {
-        assert!(STTModel::VoxtralMini.is_voxtral());
-        assert!(STTModel::VoxtralSmall.is_voxtral());
-        assert!(!STTModel::WhisperBase.is_voxtral());
+    fn display_matches_as_str() {
+        for model in ALL_MODELS {
+            assert_eq!(model.to_string(), model.as_str(), "model {model:?}");
+        }
+    }
+
+    #[test]
+    fn as_str_matches_expected_names() {
+        for (model, name) in MODEL_NAMES {
+            assert_eq!(model.as_str(), name, "model {model:?}");
+        }
+    }
+
+    #[test]
+    fn round_trips_every_model() {
+        for (model, name) in MODEL_NAMES {
+            assert_eq!(name.parse::<STTModel>().unwrap(), model, "name {name}");
+        }
     }
 
     #[test]
     fn model_and_revision_matches_expected() {
-        let (id, rev) = STTModel::WhisperLargeV3.model_and_revision();
-        assert_eq!(id, "openai/whisper-large-v3");
-        assert_eq!(rev, "main");
+        for (model, repo) in MODEL_REPOS {
+            assert_eq!(
+                model.model_and_revision(),
+                (repo, "main"),
+                "model {model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn voxtral_detection() {
+        let voxtral = [STTModel::VoxtralMini, STTModel::VoxtralSmall];
+        for model in ALL_MODELS {
+            assert_eq!(
+                model.is_voxtral(),
+                voxtral.contains(&model),
+                "model {model:?}"
+            );
+        }
     }
 }
