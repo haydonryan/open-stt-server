@@ -156,6 +156,10 @@ You can run the same suite manually with:
 just pre-commit
 ```
 
+### CI
+
+CI coverage is documented in [docs/ci.md](docs/ci.md). Required CI runs Linux jobs only; macOS test/lint coverage runs weekly and on demand in the macOS CI workflow.
+
 ### Build
 
 ```bash
