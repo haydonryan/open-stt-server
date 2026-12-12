@@ -42,6 +42,10 @@ Do not switch the base image to `latest`; that image lacks the CUDA toolkit need
 Docker Hub `haydonryan/rust-dev-image:cuda` tag instead; `build-cuda-image` publishes that
 tag on every base-image build and Docker Hub retention is independent of local registry GC.
 
+Recovery confirmed 2026-12-12: `build-rust-dev-image/build-cuda-image` build #70 restored
+`rust-dev-image:cuda` (digest `sha256:0273d85f57cea4eb3099a196e0c1ce470fa223d879c544613a5be7d4ae5db07d`),
+and `dep-bump-open-stt-server/cargo-upgrade` build #196 succeeded.
+
 ## macOS coverage (`macos.yml`)
 
 macOS test and lint coverage is intentionally outside required CI. GitHub-hosted
