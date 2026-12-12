@@ -503,7 +503,7 @@ mod tests {
 
         assert_eq!(path, blobs_dir.join(&expected_hash));
         assert_eq!(std::fs::read(&path).unwrap(), b"hash me");
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]
@@ -517,7 +517,7 @@ mod tests {
         let err = download_and_hash(&url, &blobs_dir).await.unwrap_err();
 
         assert!(err.to_string().contains("Download failed with status 500"));
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]
@@ -535,7 +535,7 @@ mod tests {
 
         assert_eq!(path, final_path);
         assert_eq!(std::fs::read(&path).unwrap(), b"old blob");
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]
@@ -553,7 +553,7 @@ mod tests {
 
         assert_eq!(path, final_path);
         assert_eq!(std::fs::read(&path).unwrap(), payload);
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]
@@ -574,7 +574,7 @@ mod tests {
         let progress: Vec<&String> = logs.iter().filter(|line| line.contains('%')).collect();
         assert_eq!(progress.len(), 1);
         assert!(progress[0].contains("100% (10 MB / 10 MB)"));
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]
@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(path, expected_symlink);
         assert_eq!(std::fs::read(&path).unwrap(), payload);
         assert!(blobs_dir.join(&expected_hash).exists());
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]
@@ -623,7 +623,7 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("Download failed with status 500"));
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]

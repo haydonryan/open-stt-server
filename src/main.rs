@@ -94,8 +94,23 @@ struct GitHubAsset {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+async fn main() -> std::process::ExitCode {
+    match run(std::env::args().collect()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => err.downcast_ref::<ConfigError>().map_or_else(
+            || {
+                eprintln!("Error: {err}");
+                std::process::ExitCode::FAILURE
+            },
+            |config_err| {
+                eprintln!("{config_err}");
+                std::process::ExitCode::from(2)
+            },
+        ),
+    }
+}
+
+async fn run(args: Vec<String>) -> Result<()> {
     if update_requested(&args) {
         let release_url =
             format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
@@ -106,19 +121,8 @@ async fn main() -> Result<()> {
     // argy cannot attach `env` to a repeating (Vec) option, so source the
     // OPEN_STT_MODELS comma-separated list manually (clap parity).
     let env_value = std::env::var("OPEN_STT_MODELS").ok();
-    if let Some(raw) = models_env_raw(&cfg.models, env_value) {
-        match models_from_env(&raw) {
-            Ok(models) => cfg.models.extend(models),
-            Err(message) => {
-                eprintln!("{message}");
-                std::process::exit(2);
-            }
-        }
-    }
-    if cfg.models.is_empty() {
-        eprintln!("error: the following required arguments were not provided: --model <model>");
-        std::process::exit(2);
-    }
+    apply_env_models(&mut cfg, env_value)?;
+    validate_config(&cfg)?;
 
     // Initialise logging
     env_logger::Builder::new()
@@ -182,12 +186,51 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Configuration failures that must exit with the CLI usage code.
+#[derive(Debug)]
+enum ConfigError {
+    InvalidEnvModels(String),
+    MissingModels,
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidEnvModels(message) => write!(f, "{message}"),
+            Self::MissingModels => {
+                write!(
+                    f,
+                    "error: the following required arguments were not provided: --model <model>"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
 fn update_requested(args: &[String]) -> bool {
     args.get(1).map(String::as_str) == Some("update")
 }
 
 fn models_env_raw(models: &[STTModel], env_value: Option<String>) -> Option<String> {
     if models.is_empty() { env_value } else { None }
+}
+
+fn apply_env_models(cfg: &mut Config, env_value: Option<String>) -> Result<(), ConfigError> {
+    if let Some(raw) = models_env_raw(&cfg.models, env_value) {
+        let models = models_from_env(&raw).map_err(ConfigError::InvalidEnvModels)?;
+        cfg.models.extend(models);
+    }
+    Ok(())
+}
+
+const fn validate_config(cfg: &Config) -> Result<(), ConfigError> {
+    if cfg.models.is_empty() {
+        Err(ConfigError::MissingModels)
+    } else {
+        Ok(())
+    }
 }
 
 fn models_from_env(raw: &str) -> Result<Vec<STTModel>, String> {
@@ -562,6 +605,7 @@ mod self_update_tests {
         asset_names: &[String],
         archive: Vec<u8>,
         downloads: Arc<AtomicUsize>,
+        max_requests: usize,
     ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -578,7 +622,7 @@ mod self_update_tests {
                 r#"{{"tag_name":"{tag_name}","assets":[{}]}}"#,
                 assets.join(",")
             );
-            loop {
+            for _ in 0..max_requests {
                 let Ok((mut socket, _peer)) = listener.accept().await else {
                     break;
                 };
@@ -669,7 +713,7 @@ mod self_update_tests {
         let dest = dir.path().join("asset.tar.gz");
         download_file(&url, &dest).await.unwrap();
         assert_eq!(fs::read(&dest).unwrap(), payload);
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]
@@ -680,7 +724,7 @@ mod self_update_tests {
         let dest = dir.path().join("asset.tar.gz");
         assert!(download_file(&url, &dest).await.is_err());
         assert!(!dest.exists());
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[test]
@@ -774,11 +818,11 @@ mod self_update_tests {
         let archive = tar_gz_with_entry(binary_name(), b"updated binary");
         let downloads = Arc::new(AtomicUsize::new(0));
         let (url, server) =
-            spawn_release_server("v9.9.9", &[asset_name], archive, Arc::clone(&downloads)).await;
+            spawn_release_server("v9.9.9", &[asset_name], archive, Arc::clone(&downloads), 2).await;
         update(&url, &install_target).await.unwrap();
         assert_eq!(fs::read(&install_target).unwrap(), b"updated binary");
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]
@@ -794,12 +838,13 @@ mod self_update_tests {
             &[asset_name],
             Vec::new(),
             Arc::clone(&downloads),
+            1,
         )
         .await;
         update(&url, &install_target).await.unwrap();
         assert_eq!(downloads.load(Ordering::SeqCst), 0);
         assert!(!install_target.exists());
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[tokio::test]
@@ -808,11 +853,11 @@ mod self_update_tests {
         let install_target = dir.path().join("installed");
         let downloads = Arc::new(AtomicUsize::new(0));
         let (url, server) =
-            spawn_release_server("v9.9.9", &[], Vec::new(), Arc::clone(&downloads)).await;
+            spawn_release_server("v9.9.9", &[], Vec::new(), Arc::clone(&downloads), 1).await;
         let err = update(&url, &install_target).await.unwrap_err();
         assert!(err.to_string().contains("missing release asset"));
         assert_eq!(downloads.load(Ordering::SeqCst), 0);
-        server.abort();
+        server.await.expect("test server task panicked");
     }
 
     #[test]
