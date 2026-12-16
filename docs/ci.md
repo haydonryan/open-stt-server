@@ -46,6 +46,29 @@ Recovery confirmed 2026-12-12: `build-rust-dev-image/build-cuda-image` build #70
 `rust-dev-image:cuda` (digest `sha256:0273d85f57cea4eb3099a196e0c1ce470fa223d879c544613a5be7d4ae5db07d`),
 and `dep-bump-open-stt-server/cargo-upgrade` build #196 succeeded.
 
+Transient worker volume failures 2026-12-16: build #200 (`9579209`) errored 6m37s before any
+step ran — Concourse reported
+`find or create container on worker 2488e54a-d7d0-4e1b-8aa7-332bedd2e07b: failed to create volume`
+at container creation on commit `6a4dec3`. Baseline validation never ran; this is worker
+infrastructure, not a source regression. Recovery is to retrigger the job on the same resource
+version:
+
+```bash
+fly -t ci check-resource -r dep-bump-open-stt-server/rust-app --team=apps
+fly -t ci trigger-job -j dep-bump-open-stt-server/cargo-upgrade --team=apps
+fly -t ci jobs -p dep-bump-open-stt-server --team=apps
+```
+
+Baseline validation is confirmed only when the job log contains `Check 'test' passed` and
+`Check 'clippy' passed`, and `fly jobs` field 3 reads `succeeded`.
+
+Recovery confirmed 2026-12-16: retriggered build #201 (`9591870`) ran on commit `6a4dec3`;
+`Check 'test' passed` and `Check 'clippy' passed` for pre-push verification, and 13 dependency
+upgrades passed checks and were pushed as commit `6876328`. The job reported `failed` only
+because the `tokenizers` 1.0.0 upgrade does not compile (`Tokenizer::from_file` removed,
+`Tokenizer: FromStr` not implemented) and was reverted; `fly jobs` field 3 reads `failed`
+for that revert, not a baseline regression.
+
 ## macOS coverage (`macos.yml`)
 
 macOS test and lint coverage is intentionally outside required CI. GitHub-hosted
