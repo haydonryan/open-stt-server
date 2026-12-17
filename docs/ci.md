@@ -65,9 +65,14 @@ Baseline validation is confirmed only when the job log contains `Check 'test' pa
 Recovery confirmed 2026-12-16: retriggered build #201 (`9591870`) ran on commit `6a4dec3`;
 `Check 'test' passed` and `Check 'clippy' passed` for pre-push verification, and 13 dependency
 upgrades passed checks and were pushed as commit `6876328`. The job reported `failed` only
-because the `tokenizers` 1.0.0 upgrade does not compile (`Tokenizer::from_file` removed,
-`Tokenizer: FromStr` not implemented) and was reverted; `fly jobs` field 3 reads `failed`
-for that revert, not a baseline regression.
+because the `tokenizers` 1.0.0 upgrade did not compile and was reverted; `fly jobs` field 3
+read `failed` for that revert, not a baseline regression.
+
+Tokenizers 1.0 migration (2026-12-17): the Whisper model now uses the tokenizers 1.0 API.
+`Tokenizer::from_file` is a crate-level free function (`tokenizers::from_file`), legacy
+`tokenizer.json` configs are deserialized with `tokenizers::from_str`, and decoding passes
+`&DecodeOptions::default()` instead of a boolean skip-special-tokens flag. The upgrade is
+committed directly in `Cargo.toml`/`Cargo.lock`, so the dep-bump job no longer reverts it.
 
 ## macOS coverage (`macos.yml`)
 

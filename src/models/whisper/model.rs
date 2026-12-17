@@ -5,7 +5,7 @@ use candle_nn::{VarBuilder, ops::softmax};
 use candle_transformers::models::whisper::{self as m, Config, audio};
 use log::{debug, info, warn};
 use std::io::Cursor;
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, Tokenizer};
 
 use crate::models::DevicePreference;
 use crate::models::audio_utils::{ResampleQuality, resample};
@@ -87,7 +87,7 @@ impl WhisperModel {
             std::fs::read_to_string(config_path).context("Failed to read config file")?;
         let config: Config = serde_json::from_str(&config_str).context("Failed to parse config")?;
 
-        let tokenizer = Tokenizer::from_file(tokenizer_path)
+        let tokenizer = tokenizers::from_file(tokenizer_path)
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
 
         let mel_bytes = match config.num_mel_bins {
@@ -247,7 +247,7 @@ impl WhisperModel {
 
         let text = self
             .tokenizer
-            .decode(&tokens, true)
+            .decode(&tokens, &DecodeOptions::default())
             .map_err(|e| anyhow::anyhow!("Tokenizer decode error: {e}"))?;
 
         Ok(text.trim_start().to_string())
@@ -416,7 +416,7 @@ mod tests {
                 "unk_token": "<unk>"
             }
         }"#;
-        json.parse::<Tokenizer>().unwrap()
+        tokenizers::from_str(json).unwrap()
     }
 
     fn test_whisper_model() -> WhisperModel {

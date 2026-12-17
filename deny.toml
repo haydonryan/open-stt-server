@@ -41,6 +41,7 @@ allow = [
     "Zlib",
     "MPL-2.0",                # symphonia (direct dep) and some transitive deps
     "CDLA-Permissive-2.0",    # community data license, permissive
+    "BSL-1.0",                # Boost Software License, permissive (xxhash-rust via tokenizers)
 ]
 confidence-threshold = 0.8
 

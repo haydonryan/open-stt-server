@@ -23,7 +23,7 @@ candle-nn = { git = "https://github.com/huggingface/candle.git", rev = "cfcbd718
 candle-transformers = { git = "https://github.com/huggingface/candle.git", rev = "cfcbd7186d13271843ce7eb41d25659bd0835850", optional = true }
 
 # Tokenizers
-tokenizers = "0.23"
+tokenizers = "1.0"
 tekken-rs = "0.1"
 
 # Audio processing
