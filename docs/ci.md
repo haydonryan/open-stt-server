@@ -74,6 +74,28 @@ Tokenizers 1.0 migration (2026-12-17): the Whisper model now uses the tokenizers
 `&DecodeOptions::default()` instead of a boolean skip-special-tokens flag. The upgrade is
 committed directly in `Cargo.toml`/`Cargo.lock`, so the dep-bump job no longer reverts it.
 
+Transient worker volume failures 2026-12-19: build #205 (`9725096`) errored 7m3s before any
+step ran — Concourse reported
+`find or create container on worker 2488e54a-d7d0-4e1b-8aa7-332bedd2e07b: failed to create volume`
+at container creation on commit `93f2a18`. The `get` step cloned the resource version and
+initialized the container, then failed before baseline validation ran; this is worker
+infrastructure, not a source regression. Recovery is to retrigger the job on the same resource
+version:
+
+```bash
+fly -t ci check-resource -r dep-bump-open-stt-server/rust-app --team=apps
+fly -t ci trigger-job -j dep-bump-open-stt-server/cargo-upgrade --team=apps
+fly -t ci jobs -p dep-bump-open-stt-server --team=apps
+```
+
+Baseline validation is confirmed only when the job log contains `Check 'test' passed` and
+`Check 'clippy' passed`, and `fly jobs` field 3 reads `succeeded`.
+
+Recovery confirmed 2026-12-19: retriggered build #206 (`9737874`) ran on commit `93f2a18`;
+`Check 'test' passed` for baseline HEAD in 113s and `Check 'clippy' passed` for baseline HEAD in
+2307s, the bulk non-pinned upgrade passed test/clippy, and pre-push validation passed before the
+job pushed commit `f664c03`; `fly jobs` field 3 reads `succeeded`.
+
 ## macOS coverage (`macos.yml`)
 
 macOS test and lint coverage is intentionally outside required CI. GitHub-hosted
