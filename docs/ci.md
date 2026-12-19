@@ -94,7 +94,8 @@ Baseline validation is confirmed only when the job log contains `Check 'test' pa
 Recovery confirmed 2026-12-19: retriggered build #206 (`9737874`) ran on commit `93f2a18`;
 `Check 'test' passed` for baseline HEAD in 113s and `Check 'clippy' passed` for baseline HEAD in
 2307s, the bulk non-pinned upgrade passed test/clippy, and pre-push validation passed before the
-job pushed commit `f664c03`; `fly jobs` field 3 reads `succeeded`.
+job pushed commit `f664c03`; `fly jobs` field 3 reads `succeeded`. Build #206 ran 49m51s
+(2026-12-19 06:20–07:08 CST).
 
 ## macOS coverage (`macos.yml`)
 
