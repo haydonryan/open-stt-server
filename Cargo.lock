@@ -839,9 +839,9 @@ dependencies = [
 
 [[package]]
 name = "cudaforge"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6aacfab69030d7d7172ea1f13d3579652375e4d0b43020710c10e5ce18d3be55"
+checksum = "1d19dbe27fb6bf579d25d00e42e4fdd3e48c9a5985599566c3a7521d156e2c7e"
 dependencies = [
  "anyhow",
  "fs2",
@@ -2517,7 +2517,7 @@ dependencies = [
  "mem_dbg",
  "prefetch-index",
  "rand 0.10.5",
- "rand_chacha 0.10.0",
+ "rand_chacha 0.10.1",
  "rdst",
  "tempfile",
  "xxhash-rust",
@@ -2663,9 +2663,9 @@ dependencies = [
 
 [[package]]
 name = "rand_chacha"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e6af7f3e25ded52c41df4e0b1af2d047e45896c2f3281792ed68a1c243daedb"
+checksum = "436542124ba846055e06bed3f40c2705a86c310daa8bb89c8304ff34f0e4a69c"
 dependencies = [
  "ppv-lite86",
  "rand_core 0.10.1",
@@ -3806,9 +3806,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -3816,7 +3816,7 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
