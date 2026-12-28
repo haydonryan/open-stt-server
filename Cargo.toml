@@ -27,7 +27,7 @@ tokenizers = "1.0"
 tekken-rs = "0.1"
 
 # Audio processing
-rubato = "5.1.1"
+rubato = "5.2.0"
 symphonia = { version = "0.6", features = ["all"] }
 
 # Utilities
@@ -39,7 +39,7 @@ log = "0.4"
 env_logger = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 semver = "1.0"
-flate2 = "1.1"
+flate2 = "1.2"
 tar = "0.4"
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 tempfile = "3.27"
