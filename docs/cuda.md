@@ -13,7 +13,7 @@ decoder GEMMs.
 | Builder | `nvidia/cuda:13.5.0-devel-ubuntu24.04` |
 | Runtime | `nvidia/cuda:13.5.0-runtime-ubuntu24.04` |
 
-The builder installs Rust `1.100.1`, matching `rust-toolchain.toml`. `cudarc`
+The builder installs Rust `1.101.0`, matching `rust-toolchain.toml`. `cudarc`
 0.19.10 exposes CUDA 13.4 bindings; CUDA 13.5 is minor-version compatible with
 the 13.4 API, so the builder sets `CUDARC_CUDA_VERSION=13040` and compiles the
 newest supported bindings against the CUDA 13.5 toolkit.
