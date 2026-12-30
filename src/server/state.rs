@@ -58,6 +58,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::models::{ModelInstance, TestModelOutcome};
+    use anyhow::{Result, anyhow};
     use tokio::sync::Mutex;
 
     fn stub_model() -> SharedModel {
@@ -79,42 +80,45 @@ mod tests {
     }
 
     #[test]
-    fn resolve_model_defaults_when_none_requested() {
+    fn resolve_model_defaults_when_none_requested() -> Result<()> {
         let state = state_with(&["whisper-tiny", "whisper-base"], "whisper-base");
         let resolved = state
             .resolve_model(None)
-            .expect("default model should resolve");
-        assert!(Arc::ptr_eq(
-            resolved,
-            state
-                .models
-                .get("whisper-base")
-                .expect("default model stored")
-        ));
+            .ok_or_else(|| anyhow!("default model should resolve"))?;
+        let stored = state
+            .models
+            .get("whisper-base")
+            .ok_or_else(|| anyhow!("default model stored"))?;
+        assert!(Arc::ptr_eq(resolved, stored));
+        Ok(())
     }
 
     #[test]
-    fn resolve_model_uses_exact_match() {
+    fn resolve_model_uses_exact_match() -> Result<()> {
         let state = state_with(&["whisper-tiny", "whisper-base"], "whisper-base");
         let resolved = state
             .resolve_model(Some("whisper-tiny"))
-            .expect("exact name should resolve");
-        assert!(Arc::ptr_eq(
-            resolved,
-            state.models.get("whisper-tiny").expect("model stored")
-        ));
+            .ok_or_else(|| anyhow!("exact name should resolve"))?;
+        let stored = state
+            .models
+            .get("whisper-tiny")
+            .ok_or_else(|| anyhow!("model stored"))?;
+        assert!(Arc::ptr_eq(resolved, stored));
+        Ok(())
     }
 
     #[test]
-    fn resolve_model_resolves_openai_alias() {
+    fn resolve_model_resolves_openai_alias() -> Result<()> {
         let state = state_with(&["whisper-tiny"], "whisper-tiny");
         let resolved = state
             .resolve_model(Some("whisper-1"))
-            .expect("alias should resolve");
-        assert!(Arc::ptr_eq(
-            resolved,
-            state.models.get("whisper-tiny").expect("model stored")
-        ));
+            .ok_or_else(|| anyhow!("alias should resolve"))?;
+        let stored = state
+            .models
+            .get("whisper-tiny")
+            .ok_or_else(|| anyhow!("model stored"))?;
+        assert!(Arc::ptr_eq(resolved, stored));
+        Ok(())
     }
 
     #[test]

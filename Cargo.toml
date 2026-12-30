@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "A Whisper-compatible STT API server"
 license = "MIT"
+repository = "https://github.com/haydonryan/open-stt-server"
+keywords = ["whisper", "speech-to-text", "stt", "openai-api", "transcription"]
+categories = ["audio", "web-programming::http-server", "command-line-utilities"]
 
 [[bin]]
 name = "open-stt-server"
@@ -13,8 +16,6 @@ path = "src/main.rs"
 # Web framework
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "fs", "io-util"] }
-tower-http = { version = "0.7", features = ["trace", "cors"] }
-
 argy = "0.1.21"
 
 # ML Framework (candle)
@@ -72,12 +73,13 @@ missing_debug_implementations = "warn"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
 lint_groups_priority = "deny"
 dbg_macro = "deny"
 get_unwrap = "deny"
 let_underscore_must_use = "deny"
 map_err_ignore = "deny"
-todo = "deny"
+todo = "warn"
 unimplemented = "deny"
 unreachable = "deny"
 unused_result_ok = "deny"
@@ -92,6 +94,9 @@ cast_lossless = "warn"
 await_holding_lock = "deny"
 large_futures = "warn"
 fn_params_excessive_bools = "deny"
+# Transitive dependencies pull incompatible major versions (candle, tokenizers,
+# audioadapter, etc.); resolving them is outside this package's control.
+multiple_crate_versions = { level = "allow", priority = 1 }
 
 [profile.release]
 lto = "fat"

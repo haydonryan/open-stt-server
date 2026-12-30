@@ -111,6 +111,7 @@ impl FromStr for STTModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::{Result, anyhow};
 
     const ALL_MODELS: [STTModel; 17] = [
         STTModel::WhisperTiny,
@@ -185,7 +186,7 @@ mod tests {
     ];
 
     #[test]
-    fn parses_every_supported_name_and_alias() {
+    fn parses_every_supported_name_and_alias() -> Result<()> {
         let cases: [(&str, STTModel); 18] = [
             ("whisper-1", STTModel::WhisperTiny),
             ("whisper-tiny", STTModel::WhisperTiny),
@@ -207,16 +208,16 @@ mod tests {
             ("voxtral-small", STTModel::VoxtralSmall),
         ];
         for (input, expected) in cases {
-            assert_eq!(
-                input.parse::<STTModel>().unwrap(),
-                expected,
-                "input {input}"
-            );
+            let parsed = input
+                .parse::<STTModel>()
+                .map_err(|e| anyhow!("failed to parse {input}: {e}"))?;
+            assert_eq!(parsed, expected, "input {input}");
         }
+        Ok(())
     }
 
     #[test]
-    fn rejects_unknown_model() {
+    fn rejects_unknown_model() -> Result<()> {
         for input in [
             "whisper-ultra",
             "",
@@ -224,9 +225,12 @@ mod tests {
             "voxtral-medium",
             "whisper-1 ",
         ] {
-            let err = input.parse::<STTModel>().unwrap_err();
+            let Err(err) = input.parse::<STTModel>() else {
+                return Err(anyhow!("expected unknown model error for {input}"));
+            };
             assert_eq!(err, format!("Unknown model: {input}"));
         }
+        Ok(())
     }
 
     #[test]
@@ -244,10 +248,14 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_every_model() {
+    fn round_trips_every_model() -> Result<()> {
         for (model, name) in MODEL_NAMES {
-            assert_eq!(name.parse::<STTModel>().unwrap(), model, "name {name}");
+            let parsed = name
+                .parse::<STTModel>()
+                .map_err(|e| anyhow!("failed to parse {name}: {e}"))?;
+            assert_eq!(parsed, model, "name {name}");
         }
+        Ok(())
     }
 
     #[test]

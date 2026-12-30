@@ -265,6 +265,7 @@ pub fn get_model_file_paths(model: STTModel) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 pub mod test_support {
     use super::{HEX, set_test_cache_dir};
+    use anyhow::Result;
     use ring::digest::{Context, SHA256};
     use std::cell::RefCell;
     use std::path::Path;
@@ -290,14 +291,18 @@ pub mod test_support {
         fn flush(&self) {}
     }
 
-    static LOG_CAPTURE_INSTALL: LazyLock<()> = LazyLock::new(|| {
+    static LOG_CAPTURE_INSTALL: LazyLock<Result<(), String>> = LazyLock::new(|| {
         log::set_boxed_logger(Box::new(CaptureLogger))
-            .expect("log capture logger must be installable");
+            .map_err(|e| format!("log capture logger must be installable: {e}"))?;
         log::set_max_level(log::LevelFilter::Info);
+        Ok(())
     });
 
-    pub fn install_log_capture() {
-        let _installed = &*LOG_CAPTURE_INSTALL;
+    pub fn install_log_capture() -> Result<()> {
+        match &*LOG_CAPTURE_INSTALL {
+            Ok(()) => Ok(()),
+            Err(message) => Err(anyhow::anyhow!("{message}")),
+        }
     }
 
     pub fn clear_logs() {
@@ -335,11 +340,11 @@ pub mod test_support {
         hex
     }
 
-    async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Result<Vec<u8>> {
         let mut request = Vec::new();
         let mut buf = [0u8; 1024];
         loop {
-            let read = socket.read(&mut buf).await.unwrap();
+            let read = socket.read(&mut buf).await?;
             if read == 0 {
                 break;
             }
@@ -348,26 +353,27 @@ pub mod test_support {
                 break;
             }
         }
-        request
+        Ok(request)
     }
 
     pub async fn spawn_http_server(
         payload: Vec<u8>,
         status_line: &'static str,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    ) -> Result<(String, tokio::task::JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {
-            let (mut socket, _peer) = listener.accept().await.unwrap();
-            let _request = read_request(&mut socket).await;
+            let (mut socket, _peer) = listener.accept().await?;
+            let _request = read_request(&mut socket).await?;
             let headers = format!(
                 "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 payload.len()
             );
-            socket.write_all(headers.as_bytes()).await.unwrap();
-            socket.write_all(&payload).await.unwrap();
+            socket.write_all(headers.as_bytes()).await?;
+            socket.write_all(&payload).await?;
+            Ok(())
         });
-        (format!("http://{addr}/file"), handle)
+        Ok((format!("http://{addr}/file"), handle))
     }
 }
 
@@ -378,6 +384,7 @@ mod tests {
         use_test_cache_dir,
     };
     use super::*;
+    use anyhow::{Result, anyhow};
     use std::path::Path;
 
     #[test]
@@ -389,14 +396,14 @@ mod tests {
     }
 
     #[test]
-    fn get_cache_paths_match_huggingface_cache_layout() {
+    fn get_cache_paths_match_huggingface_cache_layout() -> Result<()> {
         let cache_root = dirs::cache_dir()
-            .expect("cache directory")
+            .ok_or_else(|| anyhow!("cache directory"))?
             .join("huggingface")
             .join("hub");
         let model_folder = "models--mistralai--Voxtral-Mini-3B-2507";
         let (snapshot, blobs) =
-            get_cache_paths("mistralai/Voxtral-Mini-3B-2507", "main", "config.json").unwrap();
+            get_cache_paths("mistralai/Voxtral-Mini-3B-2507", "main", "config.json")?;
         assert_eq!(
             snapshot,
             cache_root
@@ -406,11 +413,12 @@ mod tests {
                 .join("config.json")
         );
         assert_eq!(blobs, cache_root.join(model_folder).join("blobs"));
+        Ok(())
     }
 
     #[test]
-    fn get_cache_paths_in_uses_provided_cache_dir() {
-        let dir = tempfile::tempdir().unwrap();
+    fn get_cache_paths_in_uses_provided_cache_dir() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let (snapshot, blobs) =
             get_cache_paths_in(dir.path(), "openai/whisper-tiny", "rev", "file");
         assert_eq!(
@@ -427,6 +435,7 @@ mod tests {
                 .join("models--openai--whisper-tiny")
                 .join("blobs")
         );
+        Ok(())
     }
 
     #[test]
@@ -491,98 +500,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_and_hash_names_blob_by_sha256() {
+    async fn download_and_hash_names_blob_by_sha256() -> Result<()> {
         let payload = b"hash me".to_vec();
         let expected_hash = sha256_hex(&payload);
-        let (url, server) = spawn_http_server(payload, "HTTP/1.1 200 OK").await;
-        let dir = tempfile::tempdir().unwrap();
+        let (url, server) = spawn_http_server(payload, "HTTP/1.1 200 OK").await?;
+        let dir = tempfile::tempdir()?;
         let blobs_dir = dir.path().join("blobs");
-        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&blobs_dir)?;
 
-        let path = download_and_hash(&url, &blobs_dir).await.unwrap();
+        let path = download_and_hash(&url, &blobs_dir).await?;
 
         assert_eq!(path, blobs_dir.join(&expected_hash));
-        assert_eq!(std::fs::read(&path).unwrap(), b"hash me");
-        server.await.expect("test server task panicked");
+        assert_eq!(std::fs::read(&path)?, b"hash me");
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn download_and_hash_returns_error_for_failed_status() {
+    async fn download_and_hash_returns_error_for_failed_status() -> Result<()> {
         let (url, server) =
-            spawn_http_server(Vec::new(), "HTTP/1.1 500 Internal Server Error").await;
-        let dir = tempfile::tempdir().unwrap();
+            spawn_http_server(Vec::new(), "HTTP/1.1 500 Internal Server Error").await?;
+        let dir = tempfile::tempdir()?;
         let blobs_dir = dir.path().join("blobs");
-        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&blobs_dir)?;
 
-        let err = download_and_hash(&url, &blobs_dir).await.unwrap_err();
+        let Err(err) = download_and_hash(&url, &blobs_dir).await else {
+            return Err(anyhow!("expected download failure"));
+        };
 
         assert!(err.to_string().contains("Download failed with status 500"));
-        server.await.expect("test server task panicked");
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn download_and_hash_reuses_existing_nonempty_blob() {
+    async fn download_and_hash_reuses_existing_nonempty_blob() -> Result<()> {
         let payload = b"new payload".to_vec();
         let hash = sha256_hex(&payload);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let blobs_dir = dir.path().join("blobs");
-        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&blobs_dir)?;
         let final_path = blobs_dir.join(&hash);
-        std::fs::write(&final_path, b"old blob").unwrap();
+        std::fs::write(&final_path, b"old blob")?;
 
-        let (url, server) = spawn_http_server(payload, "HTTP/1.1 200 OK").await;
-        let path = download_and_hash(&url, &blobs_dir).await.unwrap();
+        let (url, server) = spawn_http_server(payload, "HTTP/1.1 200 OK").await?;
+        let path = download_and_hash(&url, &blobs_dir).await?;
 
         assert_eq!(path, final_path);
-        assert_eq!(std::fs::read(&path).unwrap(), b"old blob");
-        server.await.expect("test server task panicked");
+        assert_eq!(std::fs::read(&path)?, b"old blob");
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn download_and_hash_replaces_empty_existing_blob() {
+    async fn download_and_hash_replaces_empty_existing_blob() -> Result<()> {
         let payload = b"payload".to_vec();
         let hash = sha256_hex(&payload);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let blobs_dir = dir.path().join("blobs");
-        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&blobs_dir)?;
         let final_path = blobs_dir.join(&hash);
-        std::fs::write(&final_path, b"").unwrap();
+        std::fs::write(&final_path, b"")?;
 
-        let (url, server) = spawn_http_server(payload.clone(), "HTTP/1.1 200 OK").await;
-        let path = download_and_hash(&url, &blobs_dir).await.unwrap();
+        let (url, server) = spawn_http_server(payload.clone(), "HTTP/1.1 200 OK").await?;
+        let path = download_and_hash(&url, &blobs_dir).await?;
 
         assert_eq!(path, final_path);
-        assert_eq!(std::fs::read(&path).unwrap(), payload);
-        server.await.expect("test server task panicked");
+        assert_eq!(std::fs::read(&path)?, payload);
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn download_and_hash_logs_progress_at_ten_megabyte_boundary() {
-        install_log_capture();
+    async fn download_and_hash_logs_progress_at_ten_megabyte_boundary() -> Result<()> {
+        install_log_capture()?;
         let payload = vec![b'a'; 10 * 1024 * 1024];
         let expected_hash = sha256_hex(&payload);
-        let (url, server) = spawn_http_server(payload, "HTTP/1.1 200 OK").await;
-        let dir = tempfile::tempdir().unwrap();
+        let (url, server) = spawn_http_server(payload, "HTTP/1.1 200 OK").await?;
+        let dir = tempfile::tempdir()?;
         let blobs_dir = dir.path().join("blobs");
-        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&blobs_dir)?;
 
         clear_logs();
-        let path = download_and_hash(&url, &blobs_dir).await.unwrap();
+        let path = download_and_hash(&url, &blobs_dir).await?;
         let logs = captured_logs();
 
         assert_eq!(path, blobs_dir.join(expected_hash));
         let progress: Vec<&String> = logs.iter().filter(|line| line.contains('%')).collect();
         assert_eq!(progress.len(), 1);
         assert!(progress[0].contains("100% (10 MB / 10 MB)"));
-        server.await.expect("test server task panicked");
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn download_file_downloads_and_links_blob() {
+    async fn download_file_downloads_and_links_blob() -> Result<()> {
         let payload = b"model weights".to_vec();
         let expected_hash = sha256_hex(&payload);
-        let (url, server) = spawn_http_server(payload.clone(), "HTTP/1.1 200 OK").await;
-        let dir = tempfile::tempdir().unwrap();
+        let (url, server) = spawn_http_server(payload.clone(), "HTTP/1.1 200 OK").await?;
+        let dir = tempfile::tempdir()?;
 
         let path = download_file(
             dir.path(),
@@ -591,8 +607,7 @@ mod tests {
             "main",
             "model.safetensors",
         )
-        .await
-        .unwrap();
+        .await?;
 
         let (expected_symlink, blobs_dir) = get_cache_paths_in(
             dir.path(),
@@ -601,18 +616,19 @@ mod tests {
             "model.safetensors",
         );
         assert_eq!(path, expected_symlink);
-        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(std::fs::read(&path)?, payload);
         assert!(blobs_dir.join(&expected_hash).exists());
-        server.await.expect("test server task panicked");
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn download_file_returns_error_for_failed_status() {
+    async fn download_file_returns_error_for_failed_status() -> Result<()> {
         let (url, server) =
-            spawn_http_server(Vec::new(), "HTTP/1.1 500 Internal Server Error").await;
-        let dir = tempfile::tempdir().unwrap();
+            spawn_http_server(Vec::new(), "HTTP/1.1 500 Internal Server Error").await?;
+        let dir = tempfile::tempdir()?;
 
-        let err = download_file(
+        let Err(err) = download_file(
             dir.path(),
             &url,
             "openai/whisper-tiny",
@@ -620,19 +636,26 @@ mod tests {
             "config.json",
         )
         .await
-        .unwrap_err();
+        else {
+            return Err(anyhow!("expected download failure"));
+        };
 
         assert!(err.to_string().contains("Download failed with status 500"));
-        server.await.expect("test server task panicked");
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn download_file_returns_cached_path_without_request() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn download_file_returns_cached_path_without_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let (cached_path, _) =
             get_cache_paths_in(dir.path(), "openai/whisper-tiny", "main", "config.json");
-        std::fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
-        std::fs::write(&cached_path, b"cached").unwrap();
+        std::fs::create_dir_all(
+            cached_path
+                .parent()
+                .ok_or_else(|| anyhow!("cached path has no parent"))?,
+        )?;
+        std::fs::write(&cached_path, b"cached")?;
 
         let path = download_file(
             dir.path(),
@@ -641,16 +664,16 @@ mod tests {
             "main",
             "config.json",
         )
-        .await
-        .unwrap();
+        .await?;
 
         assert_eq!(path, cached_path);
-        assert_eq!(std::fs::read(&path).unwrap(), b"cached");
+        assert_eq!(std::fs::read(&path)?, b"cached");
+        Ok(())
     }
 
     #[test]
-    fn get_model_file_paths_lists_all_cached_files() {
-        let dir = tempfile::tempdir().unwrap();
+    fn get_model_file_paths_lists_all_cached_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let _guard = use_test_cache_dir(dir.path());
         let model = STTModel::WhisperLargeV3;
         let (model_id, revision) = model.model_and_revision();
@@ -660,60 +683,72 @@ mod tests {
             .join(format!("models--{}", model_id.replace('/', "--")))
             .join("snapshots")
             .join(revision);
-        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        std::fs::create_dir_all(&snapshot_dir)?;
         for filename in &files {
-            std::fs::write(snapshot_dir.join(filename), b"weights").unwrap();
+            std::fs::write(snapshot_dir.join(filename), b"weights")?;
         }
 
-        let paths = get_model_file_paths(model).unwrap();
+        let paths = get_model_file_paths(model)?;
 
         assert_eq!(paths.len(), files.len());
         for (path, filename) in paths.iter().zip(files.iter()) {
-            assert_eq!(path.file_name().unwrap().to_str().unwrap(), *filename);
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return Err(anyhow!("missing file name"));
+            };
+            assert_eq!(name, *filename);
             assert!(path.exists());
         }
+        Ok(())
     }
 
     #[test]
-    fn get_model_file_paths_errors_when_a_file_is_missing() {
-        let dir = tempfile::tempdir().unwrap();
+    fn get_model_file_paths_errors_when_a_file_is_missing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let _guard = use_test_cache_dir(dir.path());
 
-        let err = get_model_file_paths(STTModel::WhisperLargeV3).unwrap_err();
+        let Err(err) = get_model_file_paths(STTModel::WhisperLargeV3) else {
+            return Err(anyhow!("expected missing model file error"));
+        };
 
         assert!(err.to_string().contains("config.json"));
         assert!(err.to_string().contains("--download"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ensure_model_downloaded_errors_when_cache_layout_is_blocked() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn ensure_model_downloaded_errors_when_cache_layout_is_blocked() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let _guard = use_test_cache_dir(dir.path());
         let model = STTModel::WhisperTiny;
         let (model_id, _) = model.model_and_revision();
         let model_folder = dir
             .path()
             .join(format!("models--{}", model_id.replace('/', "--")));
-        std::fs::write(&model_folder, b"not a directory").unwrap();
+        std::fs::write(&model_folder, b"not a directory")?;
 
-        let err = ensure_model_downloaded(&model).await.unwrap_err();
+        let Err(err) = ensure_model_downloaded(&model).await else {
+            return Err(anyhow!("expected cache layout error"));
+        };
 
         assert_ne!(err.to_string(), "");
+        Ok(())
     }
 
     #[test]
-    fn cache_dir_rejects_unavailable_cache_root() {
+    fn cache_dir_rejects_unavailable_cache_root() -> Result<()> {
         let expected = dirs::cache_dir()
-            .expect("cache directory")
+            .ok_or_else(|| anyhow!("cache directory"))?
             .join("huggingface")
             .join("hub");
-        assert_eq!(cache_dir().unwrap(), expected);
+        assert_eq!(cache_dir()?, expected);
+        Ok(())
     }
 
     #[test]
-    fn get_cache_paths_uses_slash_replacement_in_model_folder() {
-        let dir = tempfile::tempdir().unwrap();
+    fn get_cache_paths_uses_slash_replacement_in_model_folder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let (snapshot, _) = get_cache_paths_in(dir.path(), "owner/model", "rev", "file");
         assert!(snapshot.starts_with(Path::new(dir.path()).join("models--owner--model")));
+        Ok(())
     }
 }

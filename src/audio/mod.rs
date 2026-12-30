@@ -87,37 +87,33 @@ pub fn decode_audio_bytes(data: &[u8]) -> Result<(Vec<f32>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::{Result, anyhow};
     use symphonia::core::audio::{AudioBuffer, AudioMut, AudioSpec, Channels};
 
     /// Build a planar audio buffer with the supplied channels for append tests.
-    fn audio_buffer(channels: &[Vec<f32>]) -> AudioBuffer<f32> {
+    fn audio_buffer(channels: &[Vec<f32>]) -> Result<AudioBuffer<f32>> {
         if channels.is_empty() {
-            return AudioBuffer::<f32>::default();
+            return Ok(AudioBuffer::<f32>::default());
         }
         let frames = channels.first().map_or(0, Vec::len);
-        let channel_count = u16::try_from(channels.len()).expect("channel count fits u16");
+        let channel_count = u16::try_from(channels.len())?;
         let spec = AudioSpec::new(8000, Channels::Discrete(channel_count));
         let mut buffer = AudioBuffer::<f32>::new(spec, frames);
         buffer.resize_with_sample(frames, 0.0);
         buffer.copy_from_slice_planar(channels);
-        buffer
+        Ok(buffer)
     }
 
-    // WAV header fields are fixed-width; the truncating casts are inherent to the format.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "WAV header fields are fixed-width; the casts are inherent to the format"
-    )]
     fn wav_header(
         sample_rate: u32,
         channels: u16,
         bits_per_sample: u16,
         data_size: u32,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>> {
         let block_align = u32::from(channels) * u32::from(bits_per_sample) / 8;
         let byte_rate = sample_rate * block_align;
 
-        let mut wav = Vec::with_capacity(44 + data_size as usize);
+        let mut wav = Vec::with_capacity(44 + usize::try_from(data_size)?);
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&(36 + data_size).to_le_bytes());
         wav.extend_from_slice(b"WAVE");
@@ -127,39 +123,30 @@ mod tests {
         wav.extend_from_slice(&channels.to_le_bytes());
         wav.extend_from_slice(&sample_rate.to_le_bytes());
         wav.extend_from_slice(&byte_rate.to_le_bytes());
-        wav.extend_from_slice(&(block_align as u16).to_le_bytes());
+        wav.extend_from_slice(&u16::try_from(block_align)?.to_le_bytes());
         wav.extend_from_slice(&bits_per_sample.to_le_bytes());
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&data_size.to_le_bytes());
-        wav
+        Ok(wav)
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::needless_range_loop,
-        reason = "WAV samples are interleaved frame-major and header lengths are fixed-width"
-    )]
     fn build_pcm_wav(
         sample_rate: u32,
         channels: u16,
         bits_per_sample: u16,
         samples: &[Vec<i32>],
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>> {
         let frames = samples.first().map_or(0, Vec::len);
         let block_align = u32::from(channels) * u32::from(bits_per_sample) / 8;
-        let data_size = (frames as u32) * block_align;
-        let mut wav = wav_header(sample_rate, channels, bits_per_sample, data_size);
+        let data_size = u32::try_from(frames)? * block_align;
+        let mut wav = wav_header(sample_rate, channels, bits_per_sample, data_size)?;
 
         for frame in 0..frames {
-            for channel in 0..usize::from(channels) {
-                let sample = samples[channel][frame];
+            for channel_samples in samples.iter().take(usize::from(channels)) {
+                let sample = channel_samples[frame];
                 match bits_per_sample {
-                    8 => wav.push(u8::try_from(sample + 128).expect("8-bit PCM sample fits u8")),
-                    16 => wav.extend_from_slice(
-                        &i16::try_from(sample)
-                            .expect("16-bit PCM sample fits i16")
-                            .to_le_bytes(),
-                    ),
+                    8 => wav.push(u8::try_from(sample + 128)?),
+                    16 => wav.extend_from_slice(&i16::try_from(sample)?.to_le_bytes()),
                     24 => wav.extend_from_slice(&sample.to_le_bytes()[..3]),
                     32 => wav.extend_from_slice(&sample.to_le_bytes()),
                     _ => (),
@@ -167,28 +154,24 @@ mod tests {
             }
         }
 
-        wav
+        Ok(wav)
     }
 
     /// Build a mono 16-bit PCM WAV whose header declares more frames than the data holds.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "WAV data lengths are fixed-width in the header; the casts are inherent to the format"
-    )]
     fn build_truncated_wav(
         sample_rate: u32,
         declared_frames: usize,
         actual_frames: usize,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>> {
         let block_align = 2u32;
-        let declared_size = (declared_frames as u32) * block_align;
-        let mut wav = wav_header(sample_rate, 1, 16, declared_size);
+        let declared_size = u32::try_from(declared_frames)? * block_align;
+        let mut wav = wav_header(sample_rate, 1, 16, declared_size)?;
         let mut phase: i16 = 0;
         for _ in 0..actual_frames {
             phase = phase.wrapping_add(997);
             wav.extend_from_slice(&phase.to_le_bytes());
         }
-        wav
+        Ok(wav)
     }
 
     fn assert_samples_exact(actual: &[f32], expected: &[f32]) {
@@ -201,7 +184,7 @@ mod tests {
         }
     }
 
-    fn build_wav(sample_rate: u32, sample_count: usize) -> Vec<u8> {
+    fn build_wav(sample_rate: u32, sample_count: usize) -> Result<Vec<u8>> {
         let mut phase: i16 = 0;
         let mut samples = Vec::with_capacity(sample_count);
         for _ in 0..sample_count {
@@ -212,28 +195,30 @@ mod tests {
     }
 
     #[test]
-    fn append_mono_samples_appends_mono_channel_to_existing_samples() {
-        let buffer = audio_buffer(&[vec![0.25, -0.5, 0.75]]);
+    fn append_mono_samples_appends_mono_channel_to_existing_samples() -> Result<()> {
+        let buffer = audio_buffer(&[vec![0.25, -0.5, 0.75]])?;
         let mut samples = vec![1.5];
 
         append_mono_samples(&mut samples, &GenericAudioBufferRef::F32(&buffer));
 
         assert_samples_exact(&samples, &[1.5, 0.25, -0.5, 0.75]);
+        Ok(())
     }
 
     #[test]
-    fn append_mono_samples_appends_only_the_first_channel_of_stereo_audio() {
-        let buffer = audio_buffer(&[vec![0.1, 0.2, 0.3], vec![0.9, 0.8, 0.7]]);
+    fn append_mono_samples_appends_only_the_first_channel_of_stereo_audio() -> Result<()> {
+        let buffer = audio_buffer(&[vec![0.1, 0.2, 0.3], vec![0.9, 0.8, 0.7]])?;
         let mut samples = Vec::new();
 
         append_mono_samples(&mut samples, &GenericAudioBufferRef::F32(&buffer));
 
         assert_samples_exact(&samples, &[0.1, 0.2, 0.3]);
+        Ok(())
     }
 
     #[test]
-    fn append_mono_samples_scales_quiet_signals_to_half_full_scale() {
-        let buffer = audio_buffer(&[vec![0.0001, -0.0002, 0.0004]]);
+    fn append_mono_samples_scales_quiet_signals_to_half_full_scale() -> Result<()> {
+        let buffer = audio_buffer(&[vec![0.0001, -0.0002, 0.0004]])?;
         let mut samples = Vec::new();
 
         append_mono_samples(&mut samples, &GenericAudioBufferRef::F32(&buffer));
@@ -246,46 +231,49 @@ mod tests {
                 "expected {expected}, got {actual}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn append_mono_samples_leaves_silence_unscaled() {
-        let buffer = audio_buffer(&[vec![0.0, 0.0]]);
+    fn append_mono_samples_leaves_silence_unscaled() -> Result<()> {
+        let buffer = audio_buffer(&[vec![0.0, 0.0]])?;
         let mut samples = Vec::new();
 
         append_mono_samples(&mut samples, &GenericAudioBufferRef::F32(&buffer));
 
         assert_samples_exact(&samples, &[0.0, 0.0]);
+        Ok(())
     }
 
     #[test]
-    fn append_mono_samples_does_not_scale_at_the_quiet_threshold() {
-        let buffer = audio_buffer(&[vec![0.001, -0.001]]);
+    fn append_mono_samples_does_not_scale_at_the_quiet_threshold() -> Result<()> {
+        let buffer = audio_buffer(&[vec![0.001, -0.001]])?;
         let mut samples = Vec::new();
 
         append_mono_samples(&mut samples, &GenericAudioBufferRef::F32(&buffer));
 
         assert_samples_exact(&samples, &[0.001, -0.001]);
+        Ok(())
     }
 
     #[test]
-    fn append_mono_samples_leaves_samples_unchanged_when_buffer_has_no_channels() {
-        let buffer = audio_buffer(&[]);
+    fn append_mono_samples_leaves_samples_unchanged_when_buffer_has_no_channels() -> Result<()> {
+        let buffer = audio_buffer(&[])?;
         let mut samples = vec![0.5];
 
         append_mono_samples(&mut samples, &GenericAudioBufferRef::F32(&buffer));
 
         assert_samples_exact(&samples, &[0.5]);
+        Ok(())
     }
 
     #[test]
-    fn decodes_generated_wav_with_expected_sample_count_and_rate() {
+    fn decodes_generated_wav_with_expected_sample_count_and_rate() -> Result<()> {
         let sample_rate = 8000;
         let sample_count = 8000; // 1 second of audio
-        let wav = build_wav(sample_rate, sample_count);
+        let wav = build_wav(sample_rate, sample_count)?;
 
-        let (pcm, decoded_rate) =
-            decode_audio_bytes(&wav).expect("generated WAV should decode successfully");
+        let (pcm, decoded_rate) = decode_audio_bytes(&wav)?;
 
         assert_eq!(
             decoded_rate, sample_rate,
@@ -300,49 +288,48 @@ mod tests {
             pcm.iter().any(|&s| s != 0.0),
             "decoded audio should contain non-zero samples"
         );
+        Ok(())
     }
 
     #[test]
-    fn decodes_stereo_wav_using_the_first_channel() {
+    fn decodes_stereo_wav_using_the_first_channel() -> Result<()> {
         let left = vec![1000, -2000, 3000, -4000];
         let right = vec![2000, -3000, 4000, -5000];
-        let wav = build_pcm_wav(16000, 2, 16, &[left.clone(), right]);
+        let wav = build_pcm_wav(16000, 2, 16, &[left.clone(), right])?;
 
-        let (pcm, decoded_rate) =
-            decode_audio_bytes(&wav).expect("stereo WAV should decode successfully");
+        let (pcm, decoded_rate) = decode_audio_bytes(&wav)?;
 
         assert_eq!(decoded_rate, 16000);
         assert_eq!(pcm.len(), left.len());
         for (decoded, source) in pcm.iter().zip(&left) {
-            let expected =
-                f32::from(i16::try_from(*source).expect("left sample fits i16")) / 32_768.0;
+            let expected = f32::from(i16::try_from(*source)?) / 32_768.0;
             assert!(
                 (decoded - expected).abs() < 1e-6,
                 "expected {expected}, got {decoded}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn decodes_eight_bit_wav_variant() {
-        let wav = build_pcm_wav(16000, 1, 8, &[vec![0, 127, -128]]);
+    fn decodes_eight_bit_wav_variant() -> Result<()> {
+        let wav = build_pcm_wav(16000, 1, 8, &[vec![0, 127, -128]])?;
 
-        let (pcm, decoded_rate) =
-            decode_audio_bytes(&wav).expect("8-bit WAV should decode successfully");
+        let (pcm, decoded_rate) = decode_audio_bytes(&wav)?;
 
         assert_eq!(decoded_rate, 16000);
         assert_eq!(pcm.len(), 3);
         assert!((pcm[0] - 0.0).abs() < 1e-6);
         assert!((pcm[1] - 127.0 / 128.0).abs() < 1e-6);
         assert!((pcm[2] + 1.0).abs() < 1e-6);
+        Ok(())
     }
 
     #[test]
-    fn decodes_twenty_four_bit_wav_variant() {
-        let wav = build_pcm_wav(16000, 1, 24, &[vec![4_194_304, -4_194_304, 2_097_152]]);
+    fn decodes_twenty_four_bit_wav_variant() -> Result<()> {
+        let wav = build_pcm_wav(16000, 1, 24, &[vec![4_194_304, -4_194_304, 2_097_152]])?;
 
-        let (pcm, decoded_rate) =
-            decode_audio_bytes(&wav).expect("24-bit WAV should decode successfully");
+        let (pcm, decoded_rate) = decode_audio_bytes(&wav)?;
 
         assert_eq!(decoded_rate, 16000);
         assert_eq!(pcm.len(), 3);
@@ -353,6 +340,7 @@ mod tests {
                 "expected {expected}, got {actual}"
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -380,23 +368,26 @@ mod tests {
     }
 
     #[test]
-    fn decode_audio_bytes_rejects_wav_without_samples() {
-        let wav = build_pcm_wav(8000, 1, 16, &[Vec::new()]);
-        let err = decode_audio_bytes(&wav).expect_err("empty WAV should not decode");
+    fn decode_audio_bytes_rejects_wav_without_samples() -> Result<()> {
+        let wav = build_pcm_wav(8000, 1, 16, &[Vec::new()])?;
+        let Err(err) = decode_audio_bytes(&wav) else {
+            return Err(anyhow!("empty WAV should not decode"));
+        };
         assert!(
             err.to_string().contains("no PCM samples"),
             "expected the no-PCM-samples error, got {err}"
         );
+        Ok(())
     }
 
     #[test]
-    fn decode_audio_bytes_keeps_complete_packets_when_wav_data_is_truncated() {
-        let wav = build_truncated_wav(16000, 2000, 1152);
+    fn decode_audio_bytes_keeps_complete_packets_when_wav_data_is_truncated() -> Result<()> {
+        let wav = build_truncated_wav(16000, 2000, 1152)?;
 
-        let (pcm, decoded_rate) = decode_audio_bytes(&wav)
-            .expect("truncated WAV should return the complete packets decoded before EOF");
+        let (pcm, decoded_rate) = decode_audio_bytes(&wav)?;
 
         assert_eq!(decoded_rate, 16000);
         assert_eq!(pcm.len(), 1152);
+        Ok(())
     }
 }

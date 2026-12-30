@@ -141,7 +141,7 @@ fn pad_audio_to_chunks(mut audio: Vec<f32>) -> Vec<f32> {
     audio
 }
 
-fn build_input_tokens(batch_size: usize, audio_token_id: usize) -> Vec<u32> {
+fn build_input_tokens(batch_size: usize, audio_token_id: u32) -> Vec<u32> {
     let mut input_tokens = Vec::new();
     input_tokens.push(TOKEN_BOS);
     input_tokens.push(TOKEN_INST_BEGIN);
@@ -149,11 +149,7 @@ fn build_input_tokens(batch_size: usize, audio_token_id: usize) -> Vec<u32> {
 
     let num_audio_tokens = batch_size * TOKENS_PER_CHUNK;
     for _ in 0..num_audio_tokens {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "audio_token_id is a tokenizer index bounded by the model vocabulary"
-        )]
-        input_tokens.push(audio_token_id as u32);
+        input_tokens.push(audio_token_id);
     }
 
     input_tokens.push(TOKEN_INST_END);
@@ -194,6 +190,8 @@ fn transcribe_with_voxtral(
         ));
     }
 
+    let audio_token_id =
+        u32::try_from(audio_token_id).context("Audio token id does not fit in u32")?;
     let input_tokens = build_input_tokens(audio_features.dim(0)?, audio_token_id);
 
     let input_len = input_tokens.len();
@@ -253,13 +251,13 @@ fn post_process_transcription(text: &str) -> Option<String> {
     Some(cleaned)
 }
 
-#[allow(
-    unsafe_code,
-    reason = "mmap-backed safetensors require a documented immutability invariant for the VarBuilder lifetime"
-)]
 fn load_model_weights<'a>(model_files: &'a [PathBuf], device: &Device) -> Result<VarBuilder<'a>> {
     let dtype = DType::F16;
     info!("Loading {} safetensors files...", model_files.len());
+    #[allow(
+        unsafe_code,
+        reason = "mmap-backed safetensors require a documented immutability invariant for the VarBuilder lifetime"
+    )]
     // SAFETY: `from_mmaped_safetensors` requires the mapped weights files to stay
     // immutable for the `VarBuilder` lifetime; weights are read-only cache files.
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(model_files, dtype, device)? };
@@ -276,6 +274,12 @@ fn get_usize(json: &serde_json::Value, key: &str, default: usize) -> usize {
 fn get_f64(json: &serde_json::Value, key: &str, default: f64) -> f64 {
     json.get(key)
         .and_then(serde_json::Value::as_f64)
+        .unwrap_or(default)
+}
+
+fn get_f32(json: &serde_json::Value, key: &str, default: f32) -> f32 {
+    json.get(key)
+        .and_then(|value| serde_json::from_value::<f32>(value.clone()).ok())
         .unwrap_or(default)
 }
 
@@ -348,10 +352,6 @@ fn parse_text_config(json: &serde_json::Value) -> Result<VoxtralLlamaConfig> {
         .get("text_config")
         .ok_or_else(|| anyhow::anyhow!("Missing text_config in configuration"))?;
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "model config integer fields fit the struct's bounded u32/usize ranges"
-    )]
     Ok(VoxtralLlamaConfig {
         vocab_size: get_usize(text_json, "vocab_size", 131_072),
         hidden_size: get_usize(text_json, "hidden_size", 3072),
@@ -364,7 +364,7 @@ fn parse_text_config(json: &serde_json::Value) -> Result<VoxtralLlamaConfig> {
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| usize::try_from(v).ok()),
         rms_norm_eps: get_f64(text_json, "rms_norm_eps", 1e-5),
-        rope_theta: get_f64(text_json, "rope_theta", 100_000_000.0) as f32,
+        rope_theta: get_f32(text_json, "rope_theta", 100_000_000.0),
         max_position_embeddings: get_usize(text_json, "max_position_embeddings", 131_072),
         use_flash_attn: USE_FLASH_ATTN,
         tie_word_embeddings: get_bool(text_json, "attention_bias", BoolDefault::False),
@@ -381,6 +381,7 @@ mod tests {
         parse_audio_config, parse_text_config, post_process_transcription, prepare_audio,
         transcribe_with_voxtral,
     };
+    use anyhow::{Result, anyhow};
     use candle_core::{DType, Device, Tensor};
     use candle_nn::VarBuilder;
     use candle_transformers::models::voxtral::{
@@ -391,12 +392,12 @@ mod tests {
     use tekken::Tekkenizer;
     use tekken::config::{TokenInfo, TokenizerVersion};
 
-    fn test_voxtral_parts() -> (
+    fn test_voxtral_parts() -> Result<(
         VoxtralForConditionalGeneration,
         Tekkenizer,
         VoxtralCache,
         Device,
-    ) {
+    )> {
         let device = Device::Cpu;
         let audio_config = VoxtralEncoderConfig {
             vocab_size: 8,
@@ -437,8 +438,8 @@ mod tests {
             projector_hidden_act: "gelu".to_string(),
         };
         let vb = VarBuilder::zeros(DType::F32, &device);
-        let model = VoxtralForConditionalGeneration::new(&config, vb).unwrap();
-        let cache = VoxtralCache::new(true, DType::F32, &config.text_config, &device).unwrap();
+        let model = VoxtralForConditionalGeneration::new(&config, vb)?;
+        let cache = VoxtralCache::new(true, DType::F32, &config.text_config, &device)?;
         let tokenizer = Tekkenizer::new(
             vec![TokenInfo {
                 rank: 0,
@@ -451,9 +452,8 @@ mod tests {
             0,
             TokenizerVersion::V7,
             None,
-        )
-        .unwrap();
-        (model, tokenizer, cache, device)
+        )?;
+        Ok((model, tokenizer, cache, device))
     }
 
     #[test]
@@ -494,24 +494,27 @@ mod tests {
     }
 
     #[test]
-    fn load_mel_filters_reads_the_128_bin_filter_table() {
-        let filters = load_mel_filters().unwrap();
+    fn load_mel_filters_reads_the_128_bin_filter_table() -> Result<()> {
+        let filters = load_mel_filters()?;
         assert_eq!(filters.len(), MEL_BINS * 201);
         assert!(filters.iter().any(|&value| value != 0.0));
+        Ok(())
     }
 
     #[test]
-    fn prepare_audio_copies_samples_at_the_native_rate() {
+    fn prepare_audio_copies_samples_at_the_native_rate() -> Result<()> {
         let samples = vec![0.5, -0.5, 0.25];
-        assert_eq!(prepare_audio(&samples, SAMPLE_RATE).unwrap(), samples);
+        assert_eq!(prepare_audio(&samples, SAMPLE_RATE)?, samples);
+        Ok(())
     }
 
     #[test]
-    fn prepare_audio_resamples_samples_at_other_rates() {
+    fn prepare_audio_resamples_samples_at_other_rates() -> Result<()> {
         let samples = vec![0.5, -0.5, 0.25];
-        let resampled = prepare_audio(&samples, 8_000).unwrap();
+        let resampled = prepare_audio(&samples, 8_000)?;
         assert_ne!(resampled.len(), samples.len());
         assert!(resampled.len() > samples.len());
+        Ok(())
     }
 
     #[test]
@@ -631,8 +634,8 @@ mod tests {
     }
 
     #[test]
-    fn load_model_config_reads_every_config_field() {
-        let dir = tempfile::tempdir().unwrap();
+    fn load_model_config_reads_every_config_field() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.json");
         let audio = json!({
             "vocab_size": 7,
@@ -671,26 +674,30 @@ mod tests {
             "audio_config": audio,
             "text_config": text
         });
-        std::fs::write(&path, serde_json::to_string(&config_json).unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string(&config_json)?)?;
 
-        let config = load_model_config(&path).unwrap();
+        let config = load_model_config(&path)?;
         assert_eq!(config.audio_token_id, 99);
         assert_eq!(config.projector_hidden_act, "relu");
         assert_eq!(config.audio_config.hidden_size, 9);
         assert_eq!(config.text_config.hidden_size, 19);
+        Ok(())
     }
 
     #[test]
-    fn load_model_config_reports_invalid_json() {
-        let dir = tempfile::tempdir().unwrap();
+    fn load_model_config_reports_invalid_json() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.json");
-        std::fs::write(&path, "{").unwrap();
-        let err = load_model_config(&path).unwrap_err();
+        std::fs::write(&path, "{")?;
+        let Err(err) = load_model_config(&path) else {
+            return Err(anyhow!("expected invalid config error"));
+        };
         assert!(err.to_string().contains("Failed to parse config.json"));
+        Ok(())
     }
 
     #[test]
-    fn parse_audio_config_reads_every_field() {
+    fn parse_audio_config_reads_every_field() -> Result<()> {
         let audio = json!({
             "vocab_size": 7,
             "hidden_size": 9,
@@ -709,7 +716,7 @@ mod tests {
             "num_mel_bins": 128,
             "head_dim": 64
         });
-        let config = parse_audio_config(&json!({"audio_config": audio})).unwrap();
+        let config = parse_audio_config(&json!({"audio_config": audio}))?;
         assert_eq!(config.vocab_size, 7);
         assert_eq!(config.hidden_size, 9);
         assert_eq!(config.num_hidden_layers, 2);
@@ -726,16 +733,20 @@ mod tests {
         assert!(config.scale_embedding);
         assert_eq!(config.num_mel_bins, 128);
         assert_eq!(config.head_dim, 64);
+        Ok(())
     }
 
     #[test]
-    fn parse_audio_config_reports_missing_section() {
-        let err = parse_audio_config(&json!({})).unwrap_err();
+    fn parse_audio_config_reports_missing_section() -> Result<()> {
+        let Err(err) = parse_audio_config(&json!({})) else {
+            return Err(anyhow!("expected missing audio_config error"));
+        };
         assert!(err.to_string().contains("Missing audio_config"));
+        Ok(())
     }
 
     #[test]
-    fn parse_text_config_reads_every_field() {
+    fn parse_text_config_reads_every_field() -> Result<()> {
         let text = json!({
             "vocab_size": 17,
             "hidden_size": 19,
@@ -749,7 +760,7 @@ mod tests {
             "max_position_embeddings": 29,
             "attention_bias": true
         });
-        let config = parse_text_config(&json!({"text_config": text})).unwrap();
+        let config = parse_text_config(&json!({"text_config": text}))?;
         assert_eq!(config.vocab_size, 17);
         assert_eq!(config.hidden_size, 19);
         assert_eq!(config.intermediate_size, 23);
@@ -762,58 +773,71 @@ mod tests {
         assert_eq!(config.max_position_embeddings, 29);
         assert_eq!(config.use_flash_attn, cfg!(feature = "flash-attn"));
         assert!(config.tie_word_embeddings);
+        Ok(())
     }
 
     #[test]
-    fn parse_text_config_reports_missing_section() {
-        let err = parse_text_config(&json!({})).unwrap_err();
+    fn parse_text_config_reports_missing_section() -> Result<()> {
+        let Err(err) = parse_text_config(&json!({})) else {
+            return Err(anyhow!("expected missing text_config error"));
+        };
         assert!(err.to_string().contains("Missing text_config"));
+        Ok(())
     }
 
     #[test]
-    fn parse_text_config_defaults_missing_fields() {
-        let config = parse_text_config(&json!({"text_config": {"attention_bias": false}})).unwrap();
+    fn parse_text_config_defaults_missing_fields() -> Result<()> {
+        let config = parse_text_config(&json!({"text_config": {"attention_bias": false}}))?;
         assert_eq!(config.vocab_size, 131_072);
         assert_eq!(config.head_dim, None);
         assert!(!config.tie_word_embeddings);
+        Ok(())
     }
 
     #[test]
-    fn load_model_weights_errors_for_missing_files() {
-        let dir = tempfile::tempdir().unwrap();
+    fn load_model_weights_errors_for_missing_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let files = vec![dir.path().join("missing.safetensors")];
         assert!(load_model_weights(&files, &Device::Cpu).is_err());
+        Ok(())
     }
 
     #[test]
-    fn transcribe_with_voxtral_rejects_non_3d_features() {
-        let (model, tokenizer, cache, device) = test_voxtral_parts();
-        let features = Tensor::zeros((1, MEL_BINS), DType::F32, &device).unwrap();
-        let err = transcribe_with_voxtral(&model, &tokenizer, &features, 24, &device, &cache)
-            .unwrap_err();
+    fn transcribe_with_voxtral_rejects_non_3d_features() -> Result<()> {
+        let (model, tokenizer, cache, device) = test_voxtral_parts()?;
+        let features = Tensor::zeros((1, MEL_BINS), DType::F32, &device)?;
+        let Err(err) = transcribe_with_voxtral(&model, &tokenizer, &features, 24, &device, &cache)
+        else {
+            return Err(anyhow!("expected 3D tensor error"));
+        };
         assert!(err.to_string().contains("must be 3D tensor"));
+        Ok(())
     }
 
     #[test]
-    fn transcribe_with_voxtral_rejects_wrong_mel_bin_count() {
-        let (model, tokenizer, cache, device) = test_voxtral_parts();
-        let features = Tensor::zeros((1, 64, 3_000), DType::F32, &device).unwrap();
-        let err = transcribe_with_voxtral(&model, &tokenizer, &features, 24, &device, &cache)
-            .unwrap_err();
+    fn transcribe_with_voxtral_rejects_wrong_mel_bin_count() -> Result<()> {
+        let (model, tokenizer, cache, device) = test_voxtral_parts()?;
+        let features = Tensor::zeros((1, 64, 3_000), DType::F32, &device)?;
+        let Err(err) = transcribe_with_voxtral(&model, &tokenizer, &features, 24, &device, &cache)
+        else {
+            return Err(anyhow!("expected mel bin count error"));
+        };
         assert!(err.to_string().contains("128 mel bins"));
+        Ok(())
     }
 
     #[test]
-    fn transcribe_audio_reports_model_generation_errors() {
-        let (model, tokenizer, cache, device) = test_voxtral_parts();
+    fn transcribe_audio_reports_model_generation_errors() -> Result<()> {
+        let (model, tokenizer, cache, device) = test_voxtral_parts()?;
         let voxtral = VoxtralModel {
             model,
             tokenizer,
             device,
             audio_token_id: 24,
-            mel_filters: load_mel_filters().unwrap(),
+            mel_filters: load_mel_filters()?,
             cache,
         };
         assert!(voxtral.transcribe_audio(&[], SAMPLE_RATE).is_err());
+        Ok(())
     }
 }

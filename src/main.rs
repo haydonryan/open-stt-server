@@ -388,6 +388,7 @@ async fn update(release_url: &str, install_target: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tokio_minimal_features_test {
+    use anyhow::Result;
     use tokio::fs;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -395,12 +396,12 @@ mod tokio_minimal_features_test {
     use tokio::task::spawn_blocking;
 
     #[tokio::test]
-    async fn minimal_feature_set_smoke() {
+    async fn minimal_feature_set_smoke() -> Result<()> {
         // fs feature: async file write/read
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("smoke.txt");
-        fs::write(&path, b"hello").await.unwrap();
-        let contents = fs::read(&path).await.unwrap();
+        fs::write(&path, b"hello").await?;
+        let contents = fs::read(&path).await?;
         assert_eq!(&contents, b"hello");
 
         // sync feature: async Mutex
@@ -412,33 +413,36 @@ mod tokio_minimal_features_test {
         assert_eq!(*lock.lock().await, 1);
 
         // rt feature: spawn_blocking
-        let answer = spawn_blocking(|| 40 + 2).await.unwrap();
+        let answer = spawn_blocking(|| 40 + 2).await?;
         assert_eq!(answer, 42);
 
         // net + io-util features: TCP round trip
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         let server = tokio::spawn(async move {
-            let (mut socket, _peer) = listener.accept().await.unwrap();
+            let (mut socket, _peer) = listener.accept().await?;
             let mut buf = [0u8; 5];
-            socket.read_exact(&mut buf).await.unwrap();
-            socket.write_all(&buf).await.unwrap();
+            socket.read_exact(&mut buf).await?;
+            socket.write_all(&buf).await?;
+            Ok::<(), anyhow::Error>(())
         });
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        client.write_all(b"hello").await.unwrap();
+        let mut client = TcpStream::connect(addr).await?;
+        client.write_all(b"hello").await?;
         let mut echoed = [0u8; 5];
-        client.read_exact(&mut echoed).await.unwrap();
+        client.read_exact(&mut echoed).await?;
         assert_eq!(&echoed, b"hello");
-        server.await.unwrap();
+        server.await??;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod release_profile_test {
+    use anyhow::Result;
+
     #[test]
-    fn release_profile_is_hardened() {
-        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
-            .expect("Cargo.toml must be readable");
+    fn release_profile_is_hardened() -> Result<()> {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))?;
         let profile = manifest
             .split("[profile.release]")
             .nth(1)
@@ -453,46 +457,53 @@ mod release_profile_test {
             profile.contains("strip = \"symbols\""),
             "release strip must be symbols"
         );
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod config_tests {
     use super::*;
+    use anyhow::{Result, anyhow};
 
     #[test]
-    fn parses_models_from_comma_separated_flag() {
+    fn parses_models_from_comma_separated_flag() -> Result<()> {
         let cfg = Config::from_args(
             &["open-stt-server"],
             &["--model", "whisper-tiny,whisper-base"],
         )
-        .expect("should parse");
+        .map_err(|e| anyhow!("expected config to parse: {e:?}"))?;
         assert_eq!(
             cfg.models,
             vec![STTModel::WhisperTiny, STTModel::WhisperBase]
         );
         assert_eq!(cfg.port, 8080);
         assert_eq!(cfg.log_level, "info");
+        Ok(())
     }
 
     #[test]
-    fn parses_repeated_model_flags() {
+    fn parses_repeated_model_flags() -> Result<()> {
         let cfg = Config::from_args(
             &["open-stt-server"],
             &["--model", "whisper-tiny", "--model", "whisper-base"],
         )
-        .expect("should parse");
+        .map_err(|e| anyhow!("expected config to parse: {e:?}"))?;
         assert_eq!(
             cfg.models,
             vec![STTModel::WhisperTiny, STTModel::WhisperBase]
         );
+        Ok(())
     }
 
     #[test]
-    fn rejects_unknown_model() {
-        let err =
-            Config::from_args(&["open-stt-server"], &["--model", "whisper-ultra"]).unwrap_err();
+    fn rejects_unknown_model() -> Result<()> {
+        let Err(err) = Config::from_args(&["open-stt-server"], &["--model", "whisper-ultra"])
+        else {
+            return Err(anyhow!("expected unknown model error"));
+        };
         assert!(err.output.contains("Unknown model"));
+        Ok(())
     }
 
     #[test]
@@ -527,6 +538,7 @@ mod config_tests {
 #[cfg(test)]
 mod self_update_tests {
     use super::*;
+    use anyhow::{Result, anyhow};
     use std::io::Write as _;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -534,35 +546,33 @@ mod self_update_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn zip_with_entry(name: &str, contents: &[u8]) -> Vec<u8> {
+    fn zip_with_entry(name: &str, contents: &[u8]) -> Result<Vec<u8>> {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        writer
-            .start_file(name, zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(contents).unwrap();
-        writer.finish().unwrap().into_inner()
+        writer.start_file(name, zip::write::SimpleFileOptions::default())?;
+        writer.write_all(contents)?;
+        Ok(writer.finish()?.into_inner())
     }
 
-    fn tar_gz_with_entry(name: &str, contents: &[u8]) -> Vec<u8> {
+    fn tar_gz_with_entry(name: &str, contents: &[u8]) -> Result<Vec<u8>> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         {
             let mut builder = tar::Builder::new(&mut encoder);
             let mut header = tar::Header::new_gnu();
-            header.set_path(name).unwrap();
-            header.set_size(contents.len() as u64);
+            header.set_path(name)?;
+            header.set_size(u64::try_from(contents.len())?);
             header.set_mode(0o755);
             header.set_cksum();
-            builder.append(&header, contents).unwrap();
-            builder.finish().unwrap();
+            builder.append(&header, contents)?;
+            builder.finish()?;
         }
-        encoder.finish().unwrap()
+        Ok(encoder.finish()?)
     }
 
-    async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Result<Vec<u8>> {
         let mut request = Vec::new();
         let mut buf = [0u8; 1024];
         loop {
-            let read = socket.read(&mut buf).await.unwrap();
+            let read = socket.read(&mut buf).await?;
             if read == 0 {
                 break;
             }
@@ -571,18 +581,18 @@ mod self_update_tests {
                 break;
             }
         }
-        request
+        Ok(request)
     }
 
     async fn spawn_http_server(
         payload: Vec<u8>,
         status_line: &'static str,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    ) -> Result<(String, tokio::task::JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {
-            let (mut socket, _peer) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
+            let (mut socket, _peer) = listener.accept().await?;
+            let request = read_request(&mut socket).await?;
             let request_text = String::from_utf8_lossy(&request).to_lowercase();
             let authorized = request_text.contains("user-agent: open-stt-server");
             let (status, body) = if authorized {
@@ -594,10 +604,11 @@ mod self_update_tests {
                 "{status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            socket.write_all(headers.as_bytes()).await.unwrap();
-            socket.write_all(&body).await.unwrap();
+            socket.write_all(headers.as_bytes()).await?;
+            socket.write_all(&body).await?;
+            Ok(())
         });
-        (format!("http://{addr}/file"), handle)
+        Ok((format!("http://{addr}/file"), handle))
     }
 
     async fn spawn_release_server(
@@ -606,9 +617,9 @@ mod self_update_tests {
         archive: Vec<u8>,
         downloads: Arc<AtomicUsize>,
         max_requests: usize,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    ) -> Result<(String, tokio::task::JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         let tag_name = tag_name.to_string();
         let asset_names = asset_names.to_vec();
         let handle = tokio::spawn(async move {
@@ -626,7 +637,7 @@ mod self_update_tests {
                 let Ok((mut socket, _peer)) = listener.accept().await else {
                     break;
                 };
-                let request = read_request(&mut socket).await;
+                let request = read_request(&mut socket).await?;
                 let request_text = String::from_utf8_lossy(&request);
                 let first_line = request_text.lines().next().unwrap_or("");
                 let (found, body) = if first_line.contains("/releases/latest") {
@@ -646,11 +657,12 @@ mod self_update_tests {
                     "{status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                socket.write_all(headers.as_bytes()).await.unwrap();
-                socket.write_all(&body).await.unwrap();
+                socket.write_all(headers.as_bytes()).await?;
+                socket.write_all(&body).await?;
             }
+            Ok(())
         });
-        (format!("http://{addr}/releases/latest"), handle)
+        Ok((format!("http://{addr}/releases/latest"), handle))
     }
 
     #[test]
@@ -659,45 +671,46 @@ mod self_update_tests {
     }
 
     #[test]
-    fn target_triplet_and_archive_matches_host() {
+    fn target_triplet_and_archive_matches_host() -> Result<()> {
         let result = target_triplet_and_archive();
-        if cfg!(all(
+        let expected = if cfg!(all(
             target_os = "linux",
             target_arch = "x86_64",
             target_env = "gnu"
         )) {
-            assert_eq!(result.unwrap(), ("x86_64-unknown-linux-gnu", "tar.gz"));
+            Some(("x86_64-unknown-linux-gnu", "tar.gz"))
         } else if cfg!(all(
             target_os = "linux",
             target_arch = "x86_64",
             target_env = "musl"
         )) {
-            assert_eq!(result.unwrap(), ("x86_64-unknown-linux-musl", "tar.gz"));
+            Some(("x86_64-unknown-linux-musl", "tar.gz"))
         } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-            assert_eq!(result.unwrap(), ("aarch64-unknown-linux-gnu", "tar.gz"));
+            Some(("aarch64-unknown-linux-gnu", "tar.gz"))
         } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-            assert_eq!(result.unwrap(), ("x86_64-apple-darwin", "tar.gz"));
+            Some(("x86_64-apple-darwin", "tar.gz"))
         } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            assert_eq!(result.unwrap(), ("aarch64-apple-darwin", "tar.gz"));
+            Some(("aarch64-apple-darwin", "tar.gz"))
         } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-            assert_eq!(result.unwrap(), ("x86_64-pc-windows-msvc", "zip"));
+            Some(("x86_64-pc-windows-msvc", "zip"))
         } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-            assert_eq!(result.unwrap(), ("aarch64-pc-windows-msvc", "zip"));
+            Some(("aarch64-pc-windows-msvc", "zip"))
+        } else {
+            None
+        };
+        if let Some(expected) = expected {
+            assert_eq!(result?, expected);
         } else {
             assert!(result.is_err());
         }
+        Ok(())
     }
 
     #[test]
-    fn parse_release_version_strips_v_prefix() {
-        assert_eq!(
-            parse_release_version("v1.2.3").unwrap(),
-            Version::new(1, 2, 3)
-        );
-        assert_eq!(
-            parse_release_version("1.2.3").unwrap(),
-            Version::new(1, 2, 3)
-        );
+    fn parse_release_version_strips_v_prefix() -> Result<()> {
+        assert_eq!(parse_release_version("v1.2.3")?, Version::new(1, 2, 3));
+        assert_eq!(parse_release_version("1.2.3")?, Version::new(1, 2, 3));
+        Ok(())
     }
 
     #[test]
@@ -706,130 +719,147 @@ mod self_update_tests {
     }
 
     #[tokio::test]
-    async fn download_file_writes_bytes_from_server() {
+    async fn download_file_writes_bytes_from_server() -> Result<()> {
         let payload = b"release archive bytes".to_vec();
-        let (url, server) = spawn_http_server(payload.clone(), "HTTP/1.1 200 OK").await;
-        let dir = tempfile::tempdir().unwrap();
+        let (url, server) = spawn_http_server(payload.clone(), "HTTP/1.1 200 OK").await?;
+        let dir = tempfile::tempdir()?;
         let dest = dir.path().join("asset.tar.gz");
-        download_file(&url, &dest).await.unwrap();
-        assert_eq!(fs::read(&dest).unwrap(), payload);
-        server.await.expect("test server task panicked");
+        download_file(&url, &dest).await?;
+        assert_eq!(fs::read(&dest)?, payload);
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn download_file_returns_error_for_failed_status() {
+    async fn download_file_returns_error_for_failed_status() -> Result<()> {
         let (url, server) =
-            spawn_http_server(Vec::new(), "HTTP/1.1 500 Internal Server Error").await;
-        let dir = tempfile::tempdir().unwrap();
+            spawn_http_server(Vec::new(), "HTTP/1.1 500 Internal Server Error").await?;
+        let dir = tempfile::tempdir()?;
         let dest = dir.path().join("asset.tar.gz");
         assert!(download_file(&url, &dest).await.is_err());
         assert!(!dest.exists());
-        server.await.expect("test server task panicked");
+        server.await??;
+        Ok(())
     }
 
     #[test]
-    fn extract_release_asset_extracts_binary_from_zip() {
-        let dir = tempfile::tempdir().unwrap();
+    fn extract_release_asset_extracts_binary_from_zip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let archive = dir.path().join("release.zip");
         let output = dir.path().join("extracted");
         fs::write(
             &archive,
-            zip_with_entry("release/open-stt-server", b"zip binary"),
-        )
-        .unwrap();
-        extract_release_asset(&archive, &output).unwrap();
-        assert_eq!(fs::read(&output).unwrap(), b"zip binary");
+            zip_with_entry("release/open-stt-server", b"zip binary")?,
+        )?;
+        extract_release_asset(&archive, &output)?;
+        assert_eq!(fs::read(&output)?, b"zip binary");
+        Ok(())
     }
 
     #[test]
-    fn extract_release_asset_errors_when_zip_lacks_binary() {
-        let dir = tempfile::tempdir().unwrap();
+    fn extract_release_asset_errors_when_zip_lacks_binary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let archive = dir.path().join("release.zip");
         let output = dir.path().join("extracted");
-        fs::write(&archive, zip_with_entry("release/README.txt", b"no binary")).unwrap();
-        let err = extract_release_asset(&archive, &output).unwrap_err();
+        fs::write(
+            &archive,
+            zip_with_entry("release/README.txt", b"no binary")?,
+        )?;
+        let Err(err) = extract_release_asset(&archive, &output) else {
+            return Err(anyhow!("expected missing binary error"));
+        };
         assert!(
             err.to_string()
                 .contains("Binary not found in release archive")
         );
+        Ok(())
     }
 
     #[test]
-    fn extract_release_asset_extracts_binary_from_tar() {
-        let dir = tempfile::tempdir().unwrap();
+    fn extract_release_asset_extracts_binary_from_tar() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let archive = dir.path().join("release.tar.gz");
         let output = dir.path().join("extracted");
         fs::write(
             &archive,
-            tar_gz_with_entry("open-stt-server", b"tar binary"),
-        )
-        .unwrap();
-        extract_release_asset(&archive, &output).unwrap();
-        assert_eq!(fs::read(&output).unwrap(), b"tar binary");
+            tar_gz_with_entry("open-stt-server", b"tar binary")?,
+        )?;
+        extract_release_asset(&archive, &output)?;
+        assert_eq!(fs::read(&output)?, b"tar binary");
+        Ok(())
     }
 
     #[test]
-    fn extract_release_asset_errors_when_tar_lacks_binary() {
-        let dir = tempfile::tempdir().unwrap();
+    fn extract_release_asset_errors_when_tar_lacks_binary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let archive = dir.path().join("release.tar.gz");
         let output = dir.path().join("extracted");
-        fs::write(&archive, tar_gz_with_entry("README.txt", b"no binary")).unwrap();
-        let err = extract_release_asset(&archive, &output).unwrap_err();
+        fs::write(&archive, tar_gz_with_entry("README.txt", b"no binary")?)?;
+        let Err(err) = extract_release_asset(&archive, &output) else {
+            return Err(anyhow!("expected missing binary error"));
+        };
         assert!(
             err.to_string()
                 .contains("Binary not found in release archive")
         );
+        Ok(())
     }
 
     #[test]
-    fn install_binary_replaces_target_and_sets_executable_mode() {
-        let dir = tempfile::tempdir().unwrap();
+    fn install_binary_replaces_target_and_sets_executable_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let source = dir.path().join("downloaded");
         let target = dir.path().join("open-stt-server");
-        fs::write(&source, b"new executable").unwrap();
-        install_binary(&source, &target).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"new executable");
+        fs::write(&source, b"new executable")?;
+        install_binary(&source, &target)?;
+        assert_eq!(fs::read(&target)?, b"new executable");
         #[cfg(unix)]
         {
-            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(&target)?.permissions().mode() & 0o777;
             assert_eq!(mode, 0o755);
         }
         assert!(!dir.path().join("open-stt-server.new").exists());
+        Ok(())
     }
 
     #[test]
-    fn install_binary_errors_without_parent_directory() {
-        let dir = tempfile::tempdir().unwrap();
+    fn install_binary_errors_without_parent_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let source = dir.path().join("downloaded");
-        fs::write(&source, b"new executable").unwrap();
-        let err = install_binary(&source, Path::new("/")).unwrap_err();
+        fs::write(&source, b"new executable")?;
+        let Err(err) = install_binary(&source, Path::new("/")) else {
+            return Err(anyhow!("expected invalid install target error"));
+        };
         assert!(
             err.to_string()
                 .contains("Failed to determine executable directory")
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn update_installs_newer_release_from_server() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn update_installs_newer_release_from_server() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let install_target = dir.path().join("installed");
-        let (target_triplet, archive_ext) = target_triplet_and_archive().unwrap();
+        let (target_triplet, archive_ext) = target_triplet_and_archive()?;
         let asset_name = format!("{}-{target_triplet}.{archive_ext}", binary_name());
-        let archive = tar_gz_with_entry(binary_name(), b"updated binary");
+        let archive = tar_gz_with_entry(binary_name(), b"updated binary")?;
         let downloads = Arc::new(AtomicUsize::new(0));
         let (url, server) =
-            spawn_release_server("v9.9.9", &[asset_name], archive, Arc::clone(&downloads), 2).await;
-        update(&url, &install_target).await.unwrap();
-        assert_eq!(fs::read(&install_target).unwrap(), b"updated binary");
+            spawn_release_server("v9.9.9", &[asset_name], archive, Arc::clone(&downloads), 2)
+                .await?;
+        update(&url, &install_target).await?;
+        assert_eq!(fs::read(&install_target)?, b"updated binary");
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
-        server.await.expect("test server task panicked");
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn update_skips_when_already_latest() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn update_skips_when_already_latest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let install_target = dir.path().join("installed");
-        let (target_triplet, archive_ext) = target_triplet_and_archive().unwrap();
+        let (target_triplet, archive_ext) = target_triplet_and_archive()?;
         let asset_name = format!("{}-{target_triplet}.{archive_ext}", binary_name());
         let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
         let downloads = Arc::new(AtomicUsize::new(0));
@@ -840,24 +870,28 @@ mod self_update_tests {
             Arc::clone(&downloads),
             1,
         )
-        .await;
-        update(&url, &install_target).await.unwrap();
+        .await?;
+        update(&url, &install_target).await?;
         assert_eq!(downloads.load(Ordering::SeqCst), 0);
         assert!(!install_target.exists());
-        server.await.expect("test server task panicked");
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn update_errors_when_release_lacks_asset() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn update_errors_when_release_lacks_asset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let install_target = dir.path().join("installed");
         let downloads = Arc::new(AtomicUsize::new(0));
         let (url, server) =
-            spawn_release_server("v9.9.9", &[], Vec::new(), Arc::clone(&downloads), 1).await;
-        let err = update(&url, &install_target).await.unwrap_err();
+            spawn_release_server("v9.9.9", &[], Vec::new(), Arc::clone(&downloads), 1).await?;
+        let Err(err) = update(&url, &install_target).await else {
+            return Err(anyhow!("expected missing release asset error"));
+        };
         assert!(err.to_string().contains("missing release asset"));
         assert_eq!(downloads.load(Ordering::SeqCst), 0);
-        server.await.expect("test server task panicked");
+        server.await??;
+        Ok(())
     }
 
     #[test]
@@ -887,63 +921,76 @@ mod self_update_tests {
     }
 
     #[test]
-    fn models_from_env_skips_empty_parts() {
-        let models = models_from_env(" whisper-tiny , , whisper-base ").unwrap();
+    fn models_from_env_skips_empty_parts() -> Result<()> {
+        let models =
+            models_from_env(" whisper-tiny , , whisper-base ").map_err(|e| anyhow!("{e}"))?;
         assert_eq!(models, vec![STTModel::WhisperTiny, STTModel::WhisperBase]);
+        Ok(())
     }
 
     #[test]
-    fn models_from_env_rejects_invalid_models() {
-        let err = models_from_env("whisper-tiny,whisper-ultra").unwrap_err();
+    fn models_from_env_rejects_invalid_models() -> Result<()> {
+        let Err(err) = models_from_env("whisper-tiny,whisper-ultra") else {
+            return Err(anyhow!("expected invalid model error"));
+        };
         assert!(err.contains("invalid value in OPEN_STT_MODELS"));
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod target_triplet_tests {
     use super::target_triplet;
+    use anyhow::{Result, anyhow};
 
     #[test]
-    fn maps_supported_platforms() {
+    fn maps_supported_platforms() -> Result<()> {
         assert_eq!(
-            target_triplet("linux", "x86_64", "gnu").unwrap(),
+            target_triplet("linux", "x86_64", "gnu")?,
             ("x86_64-unknown-linux-gnu", "tar.gz")
         );
         assert_eq!(
-            target_triplet("linux", "x86_64", "musl").unwrap(),
+            target_triplet("linux", "x86_64", "musl")?,
             ("x86_64-unknown-linux-musl", "tar.gz")
         );
         assert_eq!(
-            target_triplet("linux", "aarch64", "gnu").unwrap(),
+            target_triplet("linux", "aarch64", "gnu")?,
             ("aarch64-unknown-linux-gnu", "tar.gz")
         );
         assert_eq!(
-            target_triplet("macos", "x86_64", "").unwrap(),
+            target_triplet("macos", "x86_64", "")?,
             ("x86_64-apple-darwin", "tar.gz")
         );
         assert_eq!(
-            target_triplet("macos", "aarch64", "").unwrap(),
+            target_triplet("macos", "aarch64", "")?,
             ("aarch64-apple-darwin", "tar.gz")
         );
         assert_eq!(
-            target_triplet("windows", "x86_64", "msvc").unwrap(),
+            target_triplet("windows", "x86_64", "msvc")?,
             ("x86_64-pc-windows-msvc", "zip")
         );
         assert_eq!(
-            target_triplet("windows", "aarch64", "msvc").unwrap(),
+            target_triplet("windows", "aarch64", "msvc")?,
             ("aarch64-pc-windows-msvc", "zip")
         );
+        Ok(())
     }
 
     #[test]
-    fn rejects_unsupported_platform() {
-        let err = target_triplet("freebsd", "x86_64", "gnu").unwrap_err();
+    fn rejects_unsupported_platform() -> Result<()> {
+        let Err(err) = target_triplet("freebsd", "x86_64", "gnu") else {
+            return Err(anyhow!("expected unsupported platform error"));
+        };
         assert!(err.to_string().contains("unsupported target platform"));
+        Ok(())
     }
 
     #[test]
-    fn rejects_unknown_linux_x86_64_env() {
-        let err = target_triplet("linux", "x86_64", "android").unwrap_err();
+    fn rejects_unknown_linux_x86_64_env() -> Result<()> {
+        let Err(err) = target_triplet("linux", "x86_64", "android") else {
+            return Err(anyhow!("expected unsupported platform error"));
+        };
         assert!(err.to_string().contains("unsupported target platform"));
+        Ok(())
     }
 }

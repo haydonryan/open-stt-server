@@ -11,12 +11,6 @@ pub enum ResampleQuality {
 }
 
 /// Resample audio from one sample rate to another.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "resampling converts bounded sample-rate ratios and non-negative sample counts for audio math"
-)]
 pub fn resample(
     samples: &[f32],
     from_sr: u32,
@@ -60,28 +54,20 @@ mod tests {
     use super::*;
 
     const SINC_LEN: usize = 64;
-    const MAX_RELATIVE_RATIO: f64 = 2.0;
+    const MAX_RELATIVE_RATIO: usize = 2;
 
     // Rubato's async sinc resampler sizes its output buffer with this formula.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss,
-        clippy::suboptimal_flops,
-        reason = "the resampler sizes frames with f64 ratios and non-negative frame counts"
-    )]
-    fn expected_output_len(input_len: usize, ratio: f64) -> usize {
-        let delay = (SINC_LEN as f64 * ratio / 2.0) as usize;
-        let max_output = (input_len as f64 * ratio * MAX_RELATIVE_RATIO + 10.0) as usize;
-        let expected = (ratio * input_len as f64).ceil() as usize;
+    fn expected_output_len(input_len: usize, ratio_num: usize, ratio_den: usize) -> usize {
+        let delay = SINC_LEN * ratio_num / (ratio_den * 2);
+        let max_output = input_len * ratio_num * MAX_RELATIVE_RATIO / ratio_den + 10;
+        let expected = (input_len * ratio_num).div_ceil(ratio_den);
         delay + max_output + expected
     }
 
     #[test]
-    fn resample_equal_rates_returns_samples_unchanged() {
+    fn resample_equal_rates_returns_samples_unchanged() -> Result<()> {
         let samples = vec![0.125, -0.25, 0.5, -1.0];
-        let resampled = resample(&samples, 16_000, 16_000, ResampleQuality::Fast)
-            .expect("equal-rate resampling should succeed");
+        let resampled = resample(&samples, 16_000, 16_000, ResampleQuality::Fast)?;
 
         assert_eq!(resampled.len(), samples.len());
         for (resampled, original) in resampled.iter().zip(&samples) {
@@ -90,31 +76,32 @@ mod tests {
                 "expected {original}, got {resampled}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn resample_upsamples_with_doubled_rate_and_length() {
+    fn resample_upsamples_with_doubled_rate_and_length() -> Result<()> {
         let samples = vec![0.5, -0.5, 0.25, -0.25, 0.0, 1.0];
-        let resampled =
-            resample(&samples, 2, 4, ResampleQuality::Fast).expect("up-sampling should succeed");
+        let resampled = resample(&samples, 2, 4, ResampleQuality::Fast)?;
 
-        assert_eq!(resampled.len(), expected_output_len(samples.len(), 2.0));
+        assert_eq!(resampled.len(), expected_output_len(samples.len(), 2, 1));
         assert!(
             resampled.iter().any(|&sample| sample != 0.0),
             "resampled audio should contain non-zero samples"
         );
+        Ok(())
     }
 
     #[test]
-    fn resample_downsamples_with_halved_rate_and_length() {
+    fn resample_downsamples_with_halved_rate_and_length() -> Result<()> {
         let samples = vec![0.5, -0.5, 0.25, -0.25, 0.0, 1.0];
-        let resampled =
-            resample(&samples, 4, 2, ResampleQuality::Fast).expect("down-sampling should succeed");
+        let resampled = resample(&samples, 4, 2, ResampleQuality::Fast)?;
 
-        assert_eq!(resampled.len(), expected_output_len(samples.len(), 0.5));
+        assert_eq!(resampled.len(), expected_output_len(samples.len(), 1, 2));
         assert!(
             resampled.iter().any(|&sample| sample != 0.0),
             "resampled audio should contain non-zero samples"
         );
+        Ok(())
     }
 }

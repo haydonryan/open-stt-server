@@ -68,10 +68,6 @@ pub struct WhisperModel {
 }
 
 impl WhisperModel {
-    #[allow(
-        unsafe_code,
-        reason = "mmap-backed safetensors require a documented immutability invariant for the VarBuilder lifetime"
-    )]
     pub fn new(stt_model: STTModel, preference: DevicePreference) -> Result<Self> {
         info!("Loading Whisper {stt_model:?} model...");
 
@@ -100,6 +96,10 @@ impl WhisperModel {
         cursor.read_f32_into::<LittleEndian>(&mut mel_filters)?;
 
         info!("Loading model weights...");
+        #[allow(
+            unsafe_code,
+            reason = "mmap-backed safetensors require a documented immutability invariant for the VarBuilder lifetime"
+        )]
         // SAFETY: `from_mmaped_safetensors` requires the mapped weights file to stay
         // immutable for the `VarBuilder` lifetime; weights are read-only cache files.
         let vb = unsafe {
@@ -376,6 +376,7 @@ mod tests {
         mel_frame_count, prepare_audio, prepare_audio_with, segment_bounds, segment_size,
         segment_text_is_kept, should_stop_decoding, temperature_needs_sampling,
     };
+    use anyhow::{Result, anyhow};
     use candle_core::{DType, Device, Tensor};
     use candle_nn::VarBuilder;
     use candle_transformers::models::whisper::{self as m, Config};
@@ -383,7 +384,7 @@ mod tests {
 
     const HELLO_TOKEN: usize = 6;
 
-    fn test_tokenizer() -> Tokenizer {
+    fn test_tokenizer() -> Result<Tokenizer> {
         let json = r#"{
             "version": "1.0",
             "truncation": null,
@@ -416,10 +417,10 @@ mod tests {
                 "unk_token": "<unk>"
             }
         }"#;
-        tokenizers::from_str(json).unwrap()
+        tokenizers::from_str(json).map_err(|e| anyhow!("failed to parse test tokenizer: {e}"))
     }
 
-    fn test_whisper_model() -> WhisperModel {
+    fn test_whisper_model() -> Result<WhisperModel> {
         let device = Device::Cpu;
         let config = Config {
             num_mel_bins: 80,
@@ -434,8 +435,8 @@ mod tests {
             suppress_tokens: Vec::new(),
         };
         let vb = VarBuilder::zeros(DType::F32, &device);
-        let whisper = m::model::Whisper::load(&vb, config.clone()).unwrap();
-        let tokenizer = test_tokenizer();
+        let whisper = m::model::Whisper::load(&vb, config.clone())?;
+        let tokenizer = test_tokenizer()?;
         let vocab_size = config.vocab_size;
         let suppress_tokens = Tensor::from_vec(
             (0..vocab_size)
@@ -449,15 +450,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             (vocab_size,),
             &device,
-        )
-        .unwrap();
-        let sot_token = tokenizer.token_to_id(m::SOT_TOKEN).unwrap();
-        let transcribe_token = tokenizer.token_to_id(m::TRANSCRIBE_TOKEN).unwrap();
-        let eot_token = tokenizer.token_to_id(m::EOT_TOKEN).unwrap();
-        let no_timestamps_token = tokenizer.token_to_id(m::NO_TIMESTAMPS_TOKEN).unwrap();
+        )?;
+        let lookup = |token: &str| {
+            tokenizer
+                .token_to_id(token)
+                .ok_or_else(|| anyhow!("Missing token in test tokenizer: {token}"))
+        };
+        let sot_token = lookup(m::SOT_TOKEN)?;
+        let transcribe_token = lookup(m::TRANSCRIBE_TOKEN)?;
+        let eot_token = lookup(m::EOT_TOKEN)?;
+        let no_timestamps_token = lookup(m::NO_TIMESTAMPS_TOKEN)?;
         let mel_filter_len = config.num_mel_bins * 201;
 
-        WhisperModel {
+        Ok(WhisperModel {
             model: Model::Normal(whisper),
             tokenizer,
             device,
@@ -468,11 +473,11 @@ mod tests {
             eot_token,
             no_timestamps_token,
             suppress_tokens,
-        }
+        })
     }
 
-    fn test_mel(frames: usize) -> Tensor {
-        Tensor::zeros((1, 80, frames), DType::F32, &Device::Cpu).unwrap()
+    fn test_mel(frames: usize) -> Result<Tensor> {
+        Ok(Tensor::zeros((1, 80, frames), DType::F32, &Device::Cpu)?)
     }
 
     #[test]
@@ -482,72 +487,73 @@ mod tests {
     }
 
     #[test]
-    fn encoder_forward_runs_the_encoder_and_reports_its_shape() {
-        let mut model = test_whisper_model();
+    fn encoder_forward_runs_the_encoder_and_reports_its_shape() -> Result<()> {
+        let mut model = test_whisper_model()?;
         let features = model
             .model
-            .encoder_forward(&test_mel(4), FlushMode::Enabled)
-            .unwrap();
-        assert_eq!(features.dims3().unwrap(), (1, 2, 8));
+            .encoder_forward(&test_mel(4)?, FlushMode::Enabled)?;
+        assert_eq!(features.dims3()?, (1, 2, 8));
+        Ok(())
     }
 
     #[test]
-    fn decoder_forward_runs_the_decoder_and_reports_its_shape() {
-        let mut model = test_whisper_model();
+    fn decoder_forward_runs_the_decoder_and_reports_its_shape() -> Result<()> {
+        let mut model = test_whisper_model()?;
         let features = model
             .model
-            .encoder_forward(&test_mel(4), FlushMode::Enabled)
-            .unwrap();
-        let tokens = Tensor::new(&[1u32, 2u32, 3u32, 4u32], &Device::Cpu)
-            .unwrap()
-            .unsqueeze(0)
-            .unwrap();
+            .encoder_forward(&test_mel(4)?, FlushMode::Enabled)?;
+        let tokens = Tensor::new(&[1u32, 2u32, 3u32, 4u32], &Device::Cpu)?.unsqueeze(0)?;
         let hidden = model
             .model
-            .decoder_forward(&tokens, &features, FlushMode::Enabled)
-            .unwrap();
-        assert_eq!(hidden.dims3().unwrap(), (1, 4, 8));
+            .decoder_forward(&tokens, &features, FlushMode::Enabled)?;
+        assert_eq!(hidden.dims3()?, (1, 4, 8));
+        Ok(())
     }
 
     #[test]
-    fn decoder_final_linear_projects_to_the_vocabulary_size() {
-        let model = test_whisper_model();
-        let hidden = Tensor::zeros((1, 1, 8), DType::F32, &Device::Cpu).unwrap();
-        let logits = model.model.decoder_final_linear(&hidden).unwrap();
-        assert_eq!(logits.dims3().unwrap(), (1, 1, 10));
+    fn decoder_final_linear_projects_to_the_vocabulary_size() -> Result<()> {
+        let model = test_whisper_model()?;
+        let hidden = Tensor::zeros((1, 1, 8), DType::F32, &Device::Cpu)?;
+        let logits = model.model.decoder_final_linear(&hidden)?;
+        assert_eq!(logits.dims3()?, (1, 1, 10));
+        Ok(())
     }
 
     #[test]
-    fn decode_simple_emits_only_unsuppressed_tokens_and_stops_at_the_target_length() {
-        let mut model = test_whisper_model();
-        let text = model.decode_simple(&test_mel(4), 0.0).unwrap();
+    fn decode_simple_emits_only_unsuppressed_tokens_and_stops_at_the_target_length() -> Result<()> {
+        let mut model = test_whisper_model()?;
+        let text = model.decode_simple(&test_mel(4)?, 0.0)?;
         assert_eq!(text, "hello hello hello hello");
+        Ok(())
     }
 
     #[test]
-    fn decode_with_fallback_accepts_a_non_empty_long_decode() {
-        let mut model = test_whisper_model();
-        let text = model.decode_with_fallback(&test_mel(4)).unwrap();
+    fn decode_with_fallback_accepts_a_non_empty_long_decode() -> Result<()> {
+        let mut model = test_whisper_model()?;
+        let text = model.decode_with_fallback(&test_mel(4)?)?;
         assert_eq!(text, "hello hello hello hello");
+        Ok(())
     }
 
     #[test]
-    fn decode_with_fallback_results_returns_the_first_acceptable_decode() {
+    fn decode_with_fallback_results_returns_the_first_acceptable_decode() -> Result<()> {
         let result = decode_with_fallback_results(&[0.0, 0.2], |temperature| {
             Ok(if temperature > 0.0 {
                 "hello!".to_string()
             } else {
                 "hi".to_string()
             })
-        })
-        .unwrap();
+        })?;
         assert_eq!(result, "hello!");
+        Ok(())
     }
 
     #[test]
-    fn decode_with_fallback_results_returns_empty_when_all_decodes_are_unacceptable() {
-        let result = decode_with_fallback_results(&[0.0, 0.2], |_| Ok("hi".to_string())).unwrap();
+    fn decode_with_fallback_results_returns_empty_when_all_decodes_are_unacceptable() -> Result<()>
+    {
+        let result = decode_with_fallback_results(&[0.0, 0.2], |_| Ok("hi".to_string()))?;
         assert_eq!(result, "");
+        Ok(())
     }
 
     #[test]
@@ -558,37 +564,39 @@ mod tests {
     }
 
     #[test]
-    fn decode_with_fallback_results_continues_past_early_errors() {
+    fn decode_with_fallback_results_continues_past_early_errors() -> Result<()> {
         let result = decode_with_fallback_results(&[0.0, 0.2], |temperature| {
             if temperature > 0.0 {
                 Ok("hello!".to_string())
             } else {
                 Err(anyhow::anyhow!("early decode failed"))
             }
-        })
-        .unwrap();
+        })?;
         assert_eq!(result, "hello!");
+        Ok(())
     }
 
     #[test]
-    fn run_segmented_decodes_segments_and_joins_kept_text() {
-        let mut model = test_whisper_model();
-        let text = model.run_segmented(&test_mel(4)).unwrap();
+    fn run_segmented_decodes_segments_and_joins_kept_text() -> Result<()> {
+        let mut model = test_whisper_model()?;
+        let text = model.run_segmented(&test_mel(4)?)?;
         assert_eq!(text, "hello hello hello hello");
+        Ok(())
     }
 
     #[test]
-    fn transcribe_audio_prepares_mel_and_dispatches_to_segmented_decoding() {
-        let mut model = test_whisper_model();
+    fn transcribe_audio_prepares_mel_and_dispatches_to_segmented_decoding() -> Result<()> {
+        let mut model = test_whisper_model()?;
         let audio = vec![0f32; 480];
-        let text = model.transcribe_audio(&audio, SAMPLE_RATE).unwrap();
+        let text = model.transcribe_audio(&audio, SAMPLE_RATE)?;
         assert_eq!(text, "hello hello hello hello");
+        Ok(())
     }
 
     #[test]
-    fn prepare_audio_copies_samples_at_the_native_rate() {
+    fn prepare_audio_copies_samples_at_the_native_rate() -> Result<()> {
         let samples = vec![0.5, -0.5, 0.25, -0.25, 0.0, 1.0];
-        let native = prepare_audio(&samples, SAMPLE_RATE).unwrap();
+        let native = prepare_audio(&samples, SAMPLE_RATE)?;
         assert_eq!(native.len(), samples.len());
         assert!(
             native
@@ -596,35 +604,38 @@ mod tests {
                 .zip(&samples)
                 .all(|(resampled, original)| resampled.to_bits() == original.to_bits())
         );
+        Ok(())
     }
 
     #[test]
-    fn prepare_audio_resamples_samples_at_other_rates() {
+    fn prepare_audio_resamples_samples_at_other_rates() -> Result<()> {
         let samples = vec![0.5, -0.5, 0.25, -0.25, 0.0, 1.0];
-        let resampled = prepare_audio(&samples, 8_000).unwrap();
+        let resampled = prepare_audio(&samples, 8_000)?;
         assert!(resampled.len() > samples.len());
+        Ok(())
     }
 
     #[test]
-    fn prepare_audio_with_uses_the_native_copy_without_resampling() {
+    fn prepare_audio_with_uses_the_native_copy_without_resampling() -> Result<()> {
         let samples = vec![0.5, -0.5];
-        let result = prepare_audio_with(&samples, SAMPLE_RATE, |_, _, _| Ok(vec![9.0])).unwrap();
+        let result = prepare_audio_with(&samples, SAMPLE_RATE, |_, _, _| Ok(vec![9.0]))?;
         assert_eq!(result.len(), samples.len());
         assert_eq!(result[0].to_bits(), 0.5f32.to_bits());
         assert_eq!(result[1].to_bits(), (-0.5f32).to_bits());
+        Ok(())
     }
 
     #[test]
-    fn prepare_audio_with_resamples_through_the_callback_at_other_rates() {
+    fn prepare_audio_with_resamples_through_the_callback_at_other_rates() -> Result<()> {
         let samples = vec![0.5, -0.5];
         let result = prepare_audio_with(&samples, 8_000, |_, from, to| {
             assert_eq!(from, 8_000);
             assert_eq!(to, SAMPLE_RATE);
             Ok(vec![9.0])
-        })
-        .unwrap();
+        })?;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_bits(), 9.0f32.to_bits());
+        Ok(())
     }
 
     #[test]
@@ -687,13 +698,14 @@ mod tests {
     }
 
     #[test]
-    fn apply_temperature_divides_logits_by_the_temperature() {
-        let logits = Tensor::new(&[2.0f32, 4.0f32], &Device::Cpu).unwrap();
-        let scaled = apply_temperature(&logits, 2.0).unwrap();
-        let values = scaled.to_vec1::<f32>().unwrap();
+    fn apply_temperature_divides_logits_by_the_temperature() -> Result<()> {
+        let logits = Tensor::new(&[2.0f32, 4.0f32], &Device::Cpu)?;
+        let scaled = apply_temperature(&logits, 2.0)?;
+        let values = scaled.to_vec1::<f32>()?;
         assert_eq!(values.len(), 2);
         assert_eq!(values[0].to_bits(), 1.0f32.to_bits());
         assert_eq!(values[1].to_bits(), 2.0f32.to_bits());
+        Ok(())
     }
 
     #[test]
@@ -721,10 +733,11 @@ mod tests {
     }
 
     #[test]
-    fn argmax_selects_highest_scoring_token() {
-        assert_eq!(argmax(&[0.1, 0.9, 0.4]).unwrap(), 1);
-        assert_eq!(argmax(&[0.9, 0.1, 0.4]).unwrap(), 0);
-        assert_eq!(argmax(&[0.1, 0.4, 0.9]).unwrap(), 2);
+    fn argmax_selects_highest_scoring_token() -> Result<()> {
+        assert_eq!(argmax(&[0.1, 0.9, 0.4])?, 1);
+        assert_eq!(argmax(&[0.9, 0.1, 0.4])?, 0);
+        assert_eq!(argmax(&[0.1, 0.4, 0.9])?, 2);
+        Ok(())
     }
 
     #[test]
